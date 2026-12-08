@@ -42,6 +42,7 @@ pub fn register_builtin_tools(registry: &mut ToolRegistry) {
     crate::tools::manage_connections::register(registry);
     tool_search::register(registry);
     desktop::register(registry);
+    crate::a2a_outbound::register(registry);
     project::register(registry);
     x_search::register(registry);
     video::register(registry);

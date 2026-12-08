@@ -156,6 +156,11 @@ pub struct MessagingConfig {
     /// `platforms.a2a` plugin).
     #[serde(default)]
     pub a2a: crate::a2a::A2aConfig,
+    /// Outbound A2A peers (hermes top-level `a2a_agents`): name →
+    /// `{url, auth: {type: bearer, token}, timeout, capabilities}`.
+    /// Read by the `a2a` toolset (`a2a_call`/`a2a_orchestrate`/…).
+    #[serde(default)]
+    pub a2a_agents: std::collections::BTreeMap<String, crate::a2a_outbound::PeerEntry>,
 }
 
 fn default_multimodal_injection() -> bool {
