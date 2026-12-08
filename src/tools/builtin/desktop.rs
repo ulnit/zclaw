@@ -10,7 +10,7 @@
 //! report "desktop only" if the bridge was cleared.
 
 use crate::tools::{tool, ToolAvailability, ToolRegistry};
-use serde_json::json;
+use serde_json::{json, Value};
 
 const PANES: &[&str] = &["chat", "files", "terminal", "review", "sessions"];
 
@@ -98,6 +98,8 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(desktop_preview_tool());
     registry.register(set_theme_tool());
     registry.register(react_to_message_tool());
+    registry.register(tour_tool());
+    registry.register(show_tip_tool());
 }
 
 /// Change the desktop app's appearance — accent colour, light/dark mode, layout —
@@ -834,4 +836,185 @@ mod tests {
             ToolAvailability::Unavailable(_)
         ));
     }
+}
+
+// ── show_tip / gui_tour (hermes tools/tip_tool.py + tour_tool.py parity) ──
+
+/// How long a blocking tour/tip round-trip waits. Tour `show` blocks on the
+/// user paging, so it gets the same generous bound as the theme picker.
+const TOUR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(320);
+
+fn pending_tours() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<Result<String, String>>>> {
+    static PENDING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<Result<String, String>>>>> =
+        std::sync::OnceLock::new();
+    PENDING.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Blocking tour/tip callback: emit `tour.request` and wait for the
+/// webview's `tour.respond` answer (hermes blocking-prompt bridge).
+fn tour_roundtrip(session_id: &str, payload: Value) -> Result<String, String> {
+    let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    pending_tours().lock().unwrap().insert(id.clone(), tx);
+    crate::desktop_bridge::publish(
+        session_id,
+        crate::desktop_bridge::EVENT_TOUR_REQUEST,
+        &json!({ "id": id, "payload": payload }),
+    );
+    match rx.recv_timeout(TOUR_TIMEOUT) {
+        Ok(answer) => answer,
+        Err(_) => {
+            pending_tours().lock().unwrap().remove(&id);
+            Err("The tour request timed out, or no GUI window answered. For surface='preview' open a page in the preview pane first.".to_string())
+        }
+    }
+}
+
+/// Resolve the pending `tour.request` from the renderer's `tour.respond`.
+pub fn tour_respond(id: &str, answer: Result<String, String>) -> bool {
+    let sender = pending_tours().lock().unwrap().remove(id);
+    match sender {
+        Some(tx) => tx.send(answer).is_ok(),
+        None => false,
+    }
+}
+
+const TOUR_SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+const TOUR_ACTIONS: [&str; 6] = ["targets", "show", "start", "next", "prev", "stop"];
+const TOUR_SURFACES: [&str; 2] = ["app", "preview"];
+
+fn tour_tool() -> crate::tools::Tool {
+    tool("gui_tour")
+        .description(
+            "Guided tour (highlight + narrate UI elements) in the desktop GUI: start with no \
+             steps runs the app's own built-in tour (preset quick or full); for a custom one \
+             discover targets (action='targets'), then highlight one step at a time (show) or \
+             hand over a step list the user pages (start + steps).",
+        )
+        .parameters(json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": TOUR_ACTIONS, "description": "One of: targets, show, start, next, prev, stop." },
+                "surface": { "type": "string", "enum": TOUR_SURFACES, "description": "'app' (default) or 'preview'." },
+                "selector": { "type": "string", "description": "Element to highlight; omit = centered narration." },
+                "title": { "type": "string", "description": "Popover title." },
+                "text": { "type": "string", "description": "Popover body." },
+                "side": { "type": "string", "enum": TOUR_SIDES, "description": "Popover side; omit for 'top'." },
+                "steps": { "type": "array", "items": { "type": "object" }, "description": "Custom tour steps (each: selector and/or title/text)." },
+                "step_index": { "type": "integer", "description": "Index for next/prev paging." },
+                "preset": { "type": "string", "description": "Built-in tour preset: 'quick' or 'full'." }
+            },
+            "required": ["action"]
+        }))
+        .handler(|args, ctx| async move {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+            if !TOUR_ACTIONS.contains(&action.as_str()) {
+                return Ok(json!({ "error": format!("action must be one of: {}.", TOUR_ACTIONS.join(", ")) }));
+            }
+            let surface = args.get("surface").and_then(|v| v.as_str()).unwrap_or("app").trim().to_lowercase();
+            if !TOUR_SURFACES.contains(&surface.as_str()) {
+                return Ok(json!({ "error": format!("surface must be one of: {}.", TOUR_SURFACES.join(", ")) }));
+            }
+            if let Some(side) = args.get("side").and_then(|v| v.as_str()) {
+                if !TOUR_SIDES.contains(&side) {
+                    return Ok(json!({ "error": format!("side must be one of: {}.", TOUR_SIDES.join(", ")) }));
+                }
+            }
+            if let Some(preset) = args.get("preset").and_then(|v| v.as_str()) {
+                if preset != "quick" && preset != "full" {
+                    return Ok(json!({ "error": "preset must be one of: quick, full." }));
+                }
+                if args.get("steps").is_some() {
+                    return Ok(json!({ "error": "preset picks a built-in tour; pass steps or preset, not both." }));
+                }
+            }
+            if action == "show"
+                && args.get("selector").is_none()
+                && args.get("title").is_none()
+                && args.get("text").is_none()
+            {
+                return Ok(json!({ "error": "show needs a selector (and/or title/text for the popover)." }));
+            }
+            if action == "start" && args.get("steps").is_none() && surface != "app" {
+                return Ok(json!({ "error": "The built-in tour runs on surface='app'; pass steps for a preview tour." }));
+            }
+            if action == "start" {
+                if let Some(steps) = args.get("steps") {
+                    let Some(list) = steps.as_array() else {
+                        return Ok(json!({ "error": "start needs a non-empty steps array, or no steps for the built-in tour." }));
+                    };
+                    if list.is_empty() {
+                        return Ok(json!({ "error": "start needs a non-empty steps array, or no steps for the built-in tour." }));
+                    }
+                    for (i, step) in list.iter().enumerate() {
+                        if !step.is_object() {
+                            return Ok(json!({ "error": format!("steps[{i}] must be an object.") }));
+                        }
+                        if step.get("selector").is_none() && step.get("title").is_none() && step.get("text").is_none() {
+                            return Ok(json!({ "error": format!("steps[{i}] needs a selector and/or title/text.") }));
+                        }
+                    }
+                }
+            }
+            let mut fields = json!({ "action": action, "surface": surface });
+            for key in ["selector", "title", "text", "side", "steps", "step_index", "preset"] {
+                if let Some(v) = args.get(key) {
+                    if !v.is_null() {
+                        fields[key] = v.clone();
+                    }
+                }
+            }
+            match tour_roundtrip(&ctx.session_id, fields) {
+                Ok(raw) => Ok(json!({ "success": true, "result": raw })),
+                Err(e) => Ok(json!({ "error": format!("Tour action failed: {e}") })),
+            }
+        })
+        .toolset("desktop")
+        .emoji("🧭")
+        .build()
+        .expect("gui_tour builds")
+}
+
+fn show_tip_tool() -> crate::tools::Tool {
+    tool("show_tip")
+        .description(
+            "Point at one desktop UI element with a small arrow bubble (no dimming or tour). \
+             For when a sentence is clearer with a finger on its subject. Get selectors from \
+             gui_tour(action='targets'), prefer stable:true, never guess. One tip at a time \
+             (new replaces last); say the same thing in chat too — the bubble is a pointer, \
+             not the message. Sparingly: a bubble every turn stops being read.",
+        )
+        .parameters(json!({
+            "type": "object",
+            "properties": {
+                "text": { "type": "string", "description": "The one-sentence bubble text." },
+                "selector": { "type": "string", "description": "Selector from gui_tour targets." },
+                "title": { "type": "string", "description": "Optional heading." },
+                "side": { "type": "string", "enum": TOUR_SIDES, "description": "Omit for 'top'; flips at screen edges." }
+            },
+            "required": ["text", "selector"]
+        }))
+        .handler(|args, ctx| async move {
+            if !ctx.config.display.in_app_tips {
+                return Ok(json!({ "error": "In-app tips are disabled (Settings → Appearance)." }));
+            }
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let selector = args.get("selector").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let mut fields = json!({ "action": "tip", "text": text, "selector": selector });
+            for key in ["title", "side"] {
+                if let Some(v) = args.get(key) {
+                    if !v.is_null() {
+                        fields[key] = v.clone();
+                    }
+                }
+            }
+            match tour_roundtrip(&ctx.session_id, fields) {
+                Ok(raw) => Ok(json!({ "success": true, "result": raw })),
+                Err(e) => Ok(json!({ "error": format!("Failed to show the tip: {e}") })),
+            }
+        })
+        .toolset("desktop")
+        .emoji("💬")
+        .build()
+        .expect("show_tip builds")
 }

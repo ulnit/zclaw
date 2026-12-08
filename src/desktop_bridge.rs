@@ -50,6 +50,10 @@ pub const EVENT_TERMINAL_READ: &str = "terminal.read.request";
 /// loudly if anyone renames it without deciding that.
 pub const EVENT_THEME_SET: &str = "theme.set";
 
+/// Tour/tip round-trip request (hermes `tour.request`): the payload carries
+/// the action; the renderer answers through [`crate::desktop::tour_respond`].
+pub const EVENT_TOUR_REQUEST: &str = "tour.request";
+
 /// One desktop event envelope on the bus.
 #[derive(Debug, Clone)]
 pub struct DesktopEvent {

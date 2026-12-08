@@ -1403,6 +1403,11 @@ pub struct DisplayConfig {
     /// default, enabled from the desktop app's settings (hermes
     /// `display.message_reactions`).
     pub message_reactions: bool,
+    /// In-app tip bubbles (`show_tip` tool) — on unless the user turns
+    /// them off in Settings → Appearance (hermes `desktop_ui.user_enabled
+    /// ("in_app_tips", default=True)`).
+    #[serde(default = "default_true")]
+    pub in_app_tips: bool,
     /// Active theme name — one of the built-in skins (default, ares, mono,
     /// slate, daylight, warm-lightmode, poseidon, sisyphus, charizard);
     /// blank/unset = `default` (hermes `display.skin`).
