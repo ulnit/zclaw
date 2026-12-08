@@ -704,13 +704,16 @@ fn register_kanban(registry: &mut ToolRegistry) {
     ));
 
     registry.register(
-        tool("kanban_review")
-            .description("Move your running kanban task to the review column after opening a PR. The dispatcher spawns a review agent that verifies and merges it (or rejects it back to you). Call this instead of kanban_complete when the work needs review before merge.")
+        tool("kanban_schedule")
+            .description(
+                "Park your task as 'scheduled' while it waits for a time or external event. This ends the current run and makes the task non-dispatchable. With an `until` deadline (or a `SCHEDULED_UNTIL=<ISO8601>` marker in `reason`) the dispatcher wakes it automatically once the deadline passes; without one (an event-park) an orchestrator must unblock it. A marker or `until` that cannot be read is refused instead of parked.",
+            )
             .parameters(json!({
                 "type": "object",
                 "properties": {
                     "task_id": {"type": "string", "description": "Task id (or unique prefix); defaults to the worker's own task"},
-                    "reason": {"type": "string", "description": "Short note, e.g. the PR URL"}
+                    "reason": {"type": "string", "description": "Optional reason or machine-readable wake-up marker recorded on the scheduled event (e.g. SCHEDULED_UNTIL=2026-10-14T09:30:00+03:00)."},
+                    "until": {"type": "string", "description": "ISO8601 deadline that beats any marker in reason; the dispatcher wakes the task once it passes."}
                 },
                 "required": []
             }))
@@ -725,13 +728,61 @@ fn register_kanban(registry: &mut ToolRegistry) {
                     Ok(None) => return Ok(kanban_error("task_id is required (no worker task in env)")),
                     Err(e) => return Ok(kanban_error(e)),
                 };
-                let reason = args
-                    .get("reason")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("ready for review");
-                match store.request_review(&id, reason) {
+                let reason = args.get("reason").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+                let until = args.get("until").and_then(|v| v.as_str());
+                if crate::kanban::kanban_is_goal_mode(&store, &id) {
+                    return Ok(kanban_error("goal_mode tasks cannot be scheduled: use kanban_block for a genuine external blocker, or kanban_complete so the completion judge can evaluate it."));
+                }
+                match store.schedule_task_full(&id, reason, until, crate::kanban::worker_run_id_for(&id)) {
+                    Ok((task, deadline)) => Ok(json!({
+                        "success": true,
+                        "task_id": task.id,
+                        "status": task.status,
+                        "scheduled_until": deadline,
+                    })),
+                    Err(e) => Ok(kanban_error(e)),
+                }
+            })
+            .toolset("kanban")
+            .emoji("📋")
+            .build()
+            .expect("kanban_schedule builds"),
+    );
+
+    registry.register(
+        tool("kanban_request_review")
+            .description(
+                "Hand a finished, self-verified task to a human or reviewer before it is done. Moves the task to the 'review' column and notifies the subscriber. Unlike kanban_block this is NOT a blocker — it never counts toward unblock-loop detection, so a task can cycle through review across follow-ups without ever being falsely escalated to triage. Use this instead of blocking with a free-form 'review-required:' reason.",
+            )
+            .parameters(json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Task id (or unique prefix); defaults to the worker's own task"},
+                    "summary": {"type": "string", "description": "What was implemented and how it was verified, in one or two sentences so the reviewer has context."},
+                    "metadata": {"type": "object", "description": "Optional JSON metadata merged into the review handoff."},
+                    "reviewer": {"type": "string", "description": "Reviewer profile to assign. Defaults to the reviewer recorded by the latest changes_requested event on re-review."},
+                    "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Optional deliverable file paths preserved with the handoff."}
+                },
+                "required": []
+            }))
+            .handler(|args, ctx| async move {
+                let store = match kanban_engine(&ctx) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(kanban_error(e)),
+                };
+                let id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+                let id = match kanban_resolve_id(&store, id) {
+                    Ok(Some(id)) => id,
+                    Ok(None) => return Ok(kanban_error("task_id is required (no worker task in env)")),
+                    Err(e) => return Ok(kanban_error(e)),
+                };
+                let summary = match args.get("summary").and_then(|v| v.as_str()).map(str::trim) {
+                    Some(s) if !s.is_empty() => s,
+                    _ => return Ok(kanban_error("summary is required — describe what was implemented and how it was verified so the reviewer has context")),
+                };
+                let metadata = args.get("metadata").cloned().filter(|v| v.is_object());
+                let reviewer = args.get("reviewer").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                match store.request_review_full(&id, summary, metadata.as_ref(), reviewer, crate::kanban::worker_run_id_for(&id), false) {
                     Ok(task) => Ok(json!({"success": true, "task_id": task.id, "status": task.status})),
                     Err(e) => Ok(kanban_error(e)),
                 }
@@ -739,7 +790,51 @@ fn register_kanban(registry: &mut ToolRegistry) {
             .toolset("kanban")
             .emoji("📋")
             .build()
-            .expect("kanban_review builds"),
+            .expect("kanban_request_review builds"),
+    );
+
+    registry.register(
+        tool("kanban_request_changes")
+            .description(
+                "Reviewer verdict: send the task back to its implementer with required changes. This closes the review run, reapplies parent dependency gating, and requeues the task without using block-loop accounting. Only use from a task claimed from the review column; use kanban_block only for a genuine external blocker.",
+            )
+            .parameters(json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Task id (or unique prefix); defaults to the reviewer's own task"},
+                    "reason": {"type": "string", "description": "Specific, actionable changes the implementer must make before requesting another review."}
+                },
+                "required": ["reason"]
+            }))
+            .handler(|args, ctx| async move {
+                let store = match kanban_engine(&ctx) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(kanban_error(e)),
+                };
+                let id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+                let id = match kanban_resolve_id(&store, id) {
+                    Ok(Some(id)) => id,
+                    Ok(None) => return Ok(kanban_error("task_id is required (no reviewer task in env)")),
+                    Err(e) => return Ok(kanban_error(e)),
+                };
+                let reason = match args.get("reason").and_then(|v| v.as_str()).map(str::trim) {
+                    Some(r) if !r.is_empty() => r,
+                    _ => return Ok(kanban_error("reason is required — describe the changes needed")),
+                };
+                match store.request_changes(&id, reason, crate::kanban::worker_run_id_for(&id)) {
+                    Ok((task, implementer)) => Ok(json!({
+                        "success": true,
+                        "task_id": task.id,
+                        "status": task.status,
+                        "implementer": implementer,
+                    })),
+                    Err(e) => Ok(kanban_error(e)),
+                }
+            })
+            .toolset("kanban")
+            .emoji("📋")
+            .build()
+            .expect("kanban_request_changes builds"),
     );
 
     registry.register(

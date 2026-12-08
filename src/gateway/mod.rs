@@ -37834,6 +37834,7 @@ iQ1Jvuo5E1/jLi2hE0FmBV0laMZHtsQ/6bC/bAyXFmTmMCi+nf3pVpA9T5Qh4iRz
             goal_max_turns: None,
             workflow_template_id: None,
             current_step_key: None,
+            scheduled_until: None,
             id: "t_abc".into(),
             board: "default".into(),
             title: "Ship the widget".into(),

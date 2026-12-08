@@ -65,6 +65,19 @@ pub fn worker_run_id_for(task_id: &str) -> Option<i64> {
     std::env::var("ULNCLAW_KANBAN_RUN_ID").ok()?.parse().ok()
 }
 
+/// Is this task a goal-loop worker card (hermes `goal_mode`)? The
+/// schedule tool refuses to park these: the goal loop treats
+/// `scheduled` as terminal like `blocked`, which would bypass the
+/// completion judge (#38696).
+pub fn kanban_is_goal_mode(store: &KanbanStore, task_id: &str) -> bool {
+    store
+        .get_task(task_id)
+        .ok()
+        .flatten()
+        .map(|t| t.goal_mode)
+        .unwrap_or(false)
+}
+
 /// Default per-task worker log rotation threshold — rotate at 2 MiB
 /// and keep one backup generation (hermes
 /// `DEFAULT_LOG_ROTATE_BYTES`).
@@ -284,6 +297,12 @@ pub struct Task {
     /// Current step within the workflow template (hermes
     /// `current_step_key`).
     pub current_step_key: Option<String>,
+    /// Wake deadline for a `scheduled` park (hermes `scheduled_until`):
+    /// epoch seconds resolved at park time from `until` or a
+    /// `SCHEDULED_UNTIL=<ISO8601>` marker in the reason. NULL = event
+    /// park, only `unblock` ends it. The dispatcher tick
+    /// ([`Self::wake_due_scheduled`]) wakes due parks.
+    pub scheduled_until: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +320,160 @@ pub struct Comment {
     pub author: String,
     pub body: String,
     pub created_at: i64,
+}
+
+/// Result of looking up the reviewer recorded by the latest
+/// `changes_requested` run's event (hermes `_prior_reviewer`).
+enum PriorReviewer {
+    /// First review: no prior changes_requested run.
+    None,
+    /// A durably recorded reviewer profile.
+    Known(String),
+    /// A run exists but its provenance is missing/malformed.
+    Malformed,
+}
+
+/// Parse an ISO8601 instant into epoch seconds. A naive stamp is read
+/// as UTC (hermes reads it in the configured timezone; ulnclaw has no
+/// profile timezone setting yet). `None` on any parse failure.
+pub fn parse_until_iso(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let parse_naive = |s: &str| -> Option<i64> {
+        // YYYY-MM-DD[T ]HH:MM[:SS[.fff]][Z|±HH:MM]
+        let bytes = s.as_bytes();
+        if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+            return None;
+        }
+        let year: i64 = s.get(0..4)?.parse().ok()?;
+        let month: i64 = s.get(5..7)?.parse().ok()?;
+        let day: i64 = s.get(8..10)?.parse().ok()?;
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        let mut hour = 0i64;
+        let mut min = 0i64;
+        let mut sec = 0i64;
+        let mut rest = &s[10..];
+        if rest.starts_with('T') || rest.starts_with(' ') {
+            rest = &rest[1..];
+            if rest.len() < 5 || rest.as_bytes()[2] != b':' {
+                return None;
+            }
+            hour = rest.get(0..2)?.parse().ok()?;
+            min = rest.get(3..5)?.parse().ok()?;
+            rest = &rest[5..];
+            if rest.starts_with(':') {
+                if rest.len() < 3 {
+                    return None;
+                }
+                sec = rest.get(1..3)?.parse().ok()?;
+                rest = &rest[3..];
+            }
+        }
+        if rest.starts_with('.') || rest.starts_with(',') {
+            let frac_len = rest[1..].chars().take_while(|c| c.is_ascii_digit()).count();
+            rest = &rest[1 + frac_len..];
+        }
+        let mut offset_secs = 0i64;
+        if rest == "Z" || rest == "z" {
+            // UTC
+        } else if let Some(stripped) = rest.strip_prefix('+').or_else(|| rest.strip_prefix('-')) {
+            let sign = if rest.starts_with('-') { -1 } else { 1 };
+            let ob = stripped.replace(':', "");
+            if ob.len() != 4 {
+                return None;
+            }
+            let oh: i64 = ob.get(0..2)?.parse().ok()?;
+            let om: i64 = ob.get(2..4)?.parse().ok()?;
+            offset_secs = sign * (oh * 3600 + om * 60);
+        } else if !rest.is_empty() {
+            return None;
+        }
+        // days from civil (Howard Hinnant's algorithm)
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146097 + doe - 719468;
+        Some(days * 86400 + hour * 3600 + min * 60 + sec - offset_secs)
+    };
+    parse_naive(t)
+}
+
+/// Extract a `SCHEDULED_UNTIL=<ISO8601>` marker from free text:
+/// `(raw, epoch)`. `(None, None)` = no marker; `(Some(raw), None)` = a
+/// marker that cannot be read with confidence.
+pub fn parse_scheduled_marker(text: Option<&str>) -> (Option<String>, Option<i64>) {
+    let Some(text) = text else {
+        return (None, None);
+    };
+    let Some(pos) = text.find("SCHEDULED_UNTIL") else {
+        return (None, None);
+    };
+    let rest = &text[pos + "SCHEDULED_UNTIL".len()..];
+    let rest = rest.trim_start();
+    let sep_rest = if let Some(r) = rest.strip_prefix('=') {
+        r
+    } else if let Some(r) = rest.strip_prefix(':') {
+        r
+    } else {
+        let tok: String = rest.split(|c: char| c.is_whitespace() || ",;".contains(c)).next().unwrap_or("").trim_matches(|c: char| "`'\"()[]<>".contains(c)).to_string();
+        return (Some(tok), None);
+    };
+    let value = sep_rest.trim_start().trim_start_matches(|c: char| "`'\"([<{".contains(c));
+    // date + optional time + optional offset
+    let instant_re = regex::Regex::new(
+        r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:[.,]\d{1,6})?(?:Z|z|[+-]\d{2}:?\d{2})?)?",
+    )
+    .ok();
+    let instant = instant_re.as_ref().and_then(|re| re.find(value));
+    let Some(m) = instant else {
+        let tok: String = value.split(|c: char| c.is_whitespace() || ",;".contains(c)).next().unwrap_or("").trim_matches(|c: char| "`'\"()[]<>".contains(c)).to_string();
+        return (Some(tok), None);
+    };
+    let raw = m.as_str().to_string();
+    let tail = &value[m.end()..];
+    if !tail.is_empty() && !tail.starts_with(char::is_whitespace) && !",;)]}>.\"'`".contains(tail.chars().next().unwrap()) {
+        let tok: String = value.split(|c: char| c.is_whitespace() || ",;".contains(c)).next().unwrap_or("").trim_matches(|c: char| "`'\"()[]<>".contains(c)).to_string();
+        return (Some(tok), None);
+    }
+    // more instant after the match (e.g. `9:20` after a date) = not read in full
+    let after = tail.trim_start();
+    let unread_re = regex::Regex::new(r"^[.,:]?\d|^:|^[Tt]\d").ok();
+    if unread_re.as_ref().map(|re| re.is_match(after)).unwrap_or(false) {
+        let tok: String = value.split(|c: char| c.is_whitespace() || ",;".contains(c)).next().unwrap_or("").trim_matches(|c: char| "`'\"()[]<>".contains(c)).to_string();
+        return (Some(tok), None);
+    }
+    let stamp = raw.replace(',', ".");
+    let normalized = if stamp.ends_with('Z') || stamp.ends_with('z') {
+        format!("{}+00:00", &stamp[..stamp.len() - 1])
+    } else {
+        stamp
+    };
+    (Some(raw), parse_until_iso(&normalized))
+}
+
+/// Park deadline (hermes `resolve_deadline`): explicit `until` beats a
+/// `SCHEDULED_UNTIL` marker in `reason`. A non-blank `until` or a marker
+/// that does not parse is an error.
+pub fn resolve_deadline(reason: &str, until: Option<&str>) -> Result<Option<i64>> {
+    let until = until.map(str::trim).unwrap_or("");
+    if !until.is_empty() {
+        let deadline = parse_until_iso(until).ok_or_else(|| {
+            AgentError::session(format!(
+                "kanban: unparseable until {until:?}: expected ISO8601, e.g. 2026-10-14T09:30:00+03:00"
+            ))
+        })?;
+        return Ok(Some(deadline));
+    }
+    let (raw, deadline) = parse_scheduled_marker(Some(reason));
+    if raw.is_some() && deadline.is_none() {
+        return Err(AgentError::session(format!(
+            "kanban: unreadable SCHEDULED_UNTIL marker {raw:?}: expected SCHEDULED_UNTIL=<ISO8601>, e.g. SCHEDULED_UNTIL=2026-10-14T09:30:00+03:00"
+        )));
+    }
+    Ok(deadline)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2470,6 +2643,10 @@ impl KanbanStore {
             conn.execute_batch("ALTER TABLE tasks ADD COLUMN project_id TEXT;")
                 .map_err(db_error("migrate project_id"))?;
         }
+        if !columns.contains("scheduled_until") {
+            conn.execute_batch("ALTER TABLE tasks ADD COLUMN scheduled_until INTEGER;")
+                .map_err(db_error("migrate scheduled_until"))?;
+        }
         let store = Self {
             conn: Mutex::new(conn),
             path,
@@ -3531,6 +3708,7 @@ impl KanbanStore {
             workflow_template_id: row.get("workflow_template_id")?,
             current_step_key: row.get("current_step_key")?,
             reasoning_effort: row.get("reasoning_effort")?,
+            scheduled_until: row.get("scheduled_until")?,
         })
     }
 
@@ -3539,7 +3717,7 @@ impl KanbanStore {
         claim_lock, claim_expires, last_heartbeat_at, worker_pid, skills, \
         max_runtime_seconds, idempotency_key, consecutive_failures, \
         last_failure_error, max_retries, workspace_kind, workspace_path, branch_name, project_id, \
-        session_id, current_run_id, block_kind, block_recurrences,         goal_mode, goal_max_turns, workflow_template_id, current_step_key, reasoning_effort";
+        session_id, current_run_id, block_kind, block_recurrences,         goal_mode, goal_max_turns, workflow_template_id, current_step_key, reasoning_effort, scheduled_until";
 
     pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
         let conn = self.conn.lock().unwrap();
@@ -3860,17 +4038,261 @@ impl KanbanStore {
     /// a PR (hermes review lifecycle): the worker's claim and run end,
     /// and the dispatcher spawns a review agent on a fresh claim.
     pub fn request_review(&self, id: &str, reason: &str) -> Result<Task> {
-        let task = self.transition(
+        // Operator/CLI path: explicit override (hermes `force=True`).
+        self.request_review_full(id, reason, None, None, None, true)
+    }
+
+    /// Worker hands its task to the review column (hermes
+    /// `request_review`): `running`/`ready` -> `review`; the claim is
+    /// released (only with `expected_run_id` proof on a live claim, hermes
+    /// ownership fence). The implementer (current run's profile) and an
+    /// optional reviewer are recorded on the `review_requested` event so
+    /// `request_changes` can route the card back. Without `reviewer`, a
+    /// re-review defaults to the latest `changes_requested` provenance.
+    pub fn request_review_full(
+        &self,
+        id: &str,
+        summary: &str,
+        metadata: Option<&Value>,
+        reviewer: Option<&str>,
+        expected_run_id: Option<i64>,
+        force: bool,
+    ) -> Result<Task> {
+        let now = Self::now();
+        let task = self.get_task(id)?.ok_or_else(|| AgentError::session(format!("kanban: task {id} not found")))?;
+        if !self.parents_satisfied(id)? {
+            return Err(AgentError::session(
+                String::from("kanban: parent dependencies are not satisfied"),
+            ));
+        }
+        let conn = self.conn.lock().unwrap();
+        // Ownership fence: refuse to clear a live worker's claim without
+        // expected_run_id (hermes _claim_is_live).
+        let live = task.status == "running"
+            && (task.claim_expires.map(|e| e >= now).unwrap_or(false)
+                || task.worker_pid.is_some());
+        if expected_run_id.is_none() && !force && live {
+            drop(conn);
+            return Err(AgentError::session(
+                String::from("kanban: task is running under a live claim; pass expected_run_id (worker ownership) or force=true (explicit operator override) instead of clearing the live run's claim"),
+            ));
+        }
+        // Re-review reviewer: latest changes_requested event's reviewer.
+        let reviewer = match reviewer.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => Some(r.to_string()),
+            None => match Self::prior_reviewer_conn(&conn, id)? {
+                PriorReviewer::None => None,
+                PriorReviewer::Known(r) => Some(r),
+                PriorReviewer::Malformed => {
+                    drop(conn);
+                    return Err(AgentError::session(
+                        String::from("kanban: re-review has no durable reviewer provenance (the latest changes_requested event is missing or malformed); pass reviewer= explicitly"),
+                    ));
+                }
+            },
+        };
+        // Implementer provenance: the run that did the work (profile), else
+        // the assignee when it is not the reviewer itself.
+        let implementer: Option<String> = if let Some(run_id) = task.current_run_id {
+            conn.query_row(
+                "SELECT profile FROM task_runs WHERE id = ?1",
+                params![run_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(db_error("review implementer"))?
+            .flatten()
+            .filter(|p| !p.trim().is_empty())
+        } else {
+            None
+        };
+        let implementer = implementer.or_else(|| {
+            task.assignee
+                .as_ref()
+                .filter(|a| reviewer.as_deref() != Some(a.as_str()) && !a.trim().is_empty())
+                .cloned()
+        });
+        // Placeholders are contiguous: ?1 id, then reviewer (if any),
+        // then the run guard.
+        let assignee_sql = if reviewer.is_some() { ", assignee = ?2" } else { "" };
+        let run_guard = if expected_run_id.is_some() {
+            if reviewer.is_some() { " AND current_run_id = ?3" } else { " AND current_run_id = ?2" }
+        } else {
+            ""
+        };
+        let sql = format!(
+            "UPDATE tasks SET status = 'review', claim_lock = NULL, claim_expires = NULL, worker_pid = NULL{assignee_sql}              WHERE id = ?1 AND status IN ('running', 'ready'){run_guard}"
+        );
+        let updated = if let Some(r) = &reviewer {
+            if let Some(rid) = expected_run_id {
+                conn.execute(&sql, params![id, r, rid]).map_err(db_error("request review"))?
+            } else {
+                conn.execute(&sql, params![id, r]).map_err(db_error("request review"))?
+            }
+        } else if let Some(rid) = expected_run_id {
+            conn.execute(&sql, params![id, rid]).map_err(db_error("request review"))?
+        } else {
+            conn.execute(&sql, params![id]).map_err(db_error("request review"))?
+        };
+        if updated != 1 {
+            drop(conn);
+            return Err(AgentError::session(
+                String::from("kanban: task is not in running/ready (or expected_run_id did not match the current run)"),
+            ));
+        }
+        drop(conn);
+        self.close_active_run_full(
             id,
-            &["running"],
             "review",
             "review_requested",
-            serde_json::json!({ "reason": reason }),
-            ", claim_lock = NULL, claim_expires = NULL, worker_pid = NULL",
-            vec![],
+            Some(summary),
+            None,
+            metadata.map(|m| m.to_string()).as_deref(),
         )?;
-        self.close_active_run(id, "review", "review", Some(reason), None)?;
-        Ok(task)
+        let first_line = summary.lines().next().unwrap_or("").chars().take(400).collect::<String>();
+        let mut payload = serde_json::json!({
+            "summary": first_line,
+            // Legacy key (pre-parity ulnclaw) kept so existing consumers
+            // reading `reason` keep working.
+            "reason": first_line,
+            "implementer": implementer,
+            "reviewer": reviewer,
+        });
+        if let Some(Value::Object(map)) = metadata {
+            if let Some(arts) = map.get("artifacts").cloned() {
+                payload["artifacts"] = arts;
+            }
+        }
+        self.append_event(id, "review_requested", payload)?;
+        self.get_task(id)?
+            .ok_or_else(|| AgentError::session("kanban: task vanished"))
+    }
+
+    fn prior_reviewer_conn(conn: &rusqlite::Connection, task_id: &str) -> Result<PriorReviewer> {
+        let changes_run: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM task_runs WHERE task_id = ?1 AND outcome = 'changes_requested' ORDER BY id DESC LIMIT 1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error("prior reviewer"))?
+            .flatten();
+        let Some(run_id) = changes_run else {
+            return Ok(PriorReviewer::None);
+        };
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload FROM task_events WHERE task_id = ?1 AND kind = 'changes_requested' AND json_extract(payload, '$.run_id') = ?2 ORDER BY id DESC LIMIT 1",
+                params![task_id, run_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_error("prior reviewer"))?;
+        let reviewer = payload
+            .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+            .and_then(|v| v.get("reviewer").and_then(|r| r.as_str()).map(str::to_string))
+            .filter(|r| !r.trim().is_empty());
+        Ok(match reviewer {
+            Some(r) => PriorReviewer::Known(r),
+            None => PriorReviewer::Malformed,
+        })
+    }
+
+    /// Reviewer verdict: close the active review run and hand the task
+    /// back to the implementer recorded on the latest `review_requested`
+    /// event (hermes `request_changes`). Landing status follows parent
+    /// gating; consecutive_failures is deliberately preserved. Returns
+    /// `(task, implementer)`.
+    pub fn request_changes(
+        &self,
+        id: &str,
+        reason: &str,
+        expected_run_id: Option<i64>,
+    ) -> Result<(Task, String)> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(AgentError::session(String::from("kanban: reason is required")));
+        }
+        let task = self.get_task(id)?.ok_or_else(|| AgentError::session(format!("kanban: task {id} not found")))?;
+        let current_run_id = task.current_run_id.ok_or_else(|| {
+            AgentError::session(String::from("kanban: task is not in an active review run"))
+        })?;
+        if task.status != "running" {
+            return Err(AgentError::session(String::from("kanban: task is not in an active review run")));
+        }
+        if let Some(rid) = expected_run_id {
+            if rid != current_run_id {
+                return Err(AgentError::session(String::from("kanban: run_id mismatch")));
+            }
+        }
+        // The active run must have been claimed from review.
+        let claimed_source: Option<String> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT payload FROM task_events WHERE task_id = ?1 AND kind = 'claimed' AND json_extract(payload, '$.run_id') = ?2 ORDER BY id DESC LIMIT 1",
+                params![id, current_run_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_error("request changes claimed"))?
+            .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+            .and_then(|v| v.get("source_status").and_then(|s| s.as_str()).map(str::to_string))
+        };
+        if claimed_source.as_deref() != Some("review") {
+            return Err(AgentError::session(
+                String::from("kanban: active run was not claimed from review"),
+            ));
+        }
+        // Implementer from the latest review_requested event.
+        let implementer: Option<String> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT payload FROM task_events WHERE task_id = ?1 AND kind = 'review_requested' ORDER BY id DESC LIMIT 1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_error("request changes provenance"))?
+            .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+            .and_then(|v| v.get("implementer").and_then(|s| s.as_str()).map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+        };
+        let Some(implementer) = implementer else {
+            return Err(AgentError::session(
+                String::from("kanban: review handoff has no valid implementer provenance"),
+            ));
+        };
+        let reviewer = task.assignee.clone().filter(|a| !a.trim().is_empty());
+        let landing = if self.parents_satisfied(id)? { "ready" } else { "todo" };
+        let conn = self.conn.lock().unwrap();
+        let updated = conn
+            .execute(
+                "UPDATE tasks SET status = ?2, assignee = COALESCE(?3, assignee), claim_lock = NULL, claim_expires = NULL, worker_pid = NULL                  WHERE id = ?1 AND status = 'running' AND current_run_id = ?4",
+                params![id, landing, implementer, current_run_id],
+            )
+            .map_err(db_error("request changes"))?;
+        drop(conn);
+        if updated != 1 {
+            return Err(AgentError::session(
+                String::from("kanban: task changed during review handoff"),
+            ));
+        }
+        let closed_run = self.close_active_run(id, landing, "changes_requested", Some(reason), None)?;
+        self.append_event(
+            id,
+            "changes_requested",
+            serde_json::json!({
+                "reason": reason,
+                "implementer": implementer,
+                "reviewer": reviewer,
+                "status": landing,
+                "run_id": closed_run,
+            }),
+        )?;
+        let task = self.get_task(id)?
+            .ok_or_else(|| AgentError::session("kanban: task vanished"))?;
+        Ok((task, implementer))
     }
 
     /// Claim a review-column task (hermes `claim_review_task`):
@@ -3915,7 +4337,7 @@ impl KanbanStore {
         self.append_event(
             id,
             "claimed",
-            serde_json::json!({ "lock": lock, "expires": expires, "claimer": claimer, "run_id": run_id, "review": true }),
+            serde_json::json!({ "lock": lock, "expires": expires, "claimer": claimer, "run_id": run_id, "review": true, "source_status": "review" }),
         )?;
         self.get_task(id)?
             .ok_or_else(|| AgentError::session("kanban: task vanished"))
@@ -4570,21 +4992,52 @@ impl KanbanStore {
     }
 
     /// Park a task in the scheduled column — waiting on time, not human
-    /// input (hermes `kanban schedule`). The reason doubles as a comment.
+    /// input (hermes `schedule_task`). The deadline comes from `until`
+    /// (ISO8601; beats the reason marker) or a `SCHEDULED_UNTIL=<ISO8601>`
+    /// marker in `reason`; with one, the dispatcher tick
+    /// ([`Self::wake_due_scheduled`]) wakes the park once it passes.
+    /// Without one, `unblock` is the only exit. A non-blank `until` or a
+    /// marker that does not parse is refused BEFORE any write, so a park
+    /// the caller meant to be timed never silently becomes an event park.
     pub fn schedule_task(&self, id: &str, reason: &str) -> Result<Task> {
-        let task = self.transition(
-            id,
-            &["todo", "ready", "blocked"],
-            "scheduled",
-            "scheduled",
-            serde_json::json!({ "reason": reason }),
-            "",
-            vec![],
-        )?;
+        self.schedule_task_full(id, reason, None, None).map(|(t, _)| t)
+    }
+
+    /// [`Self::schedule_task`] returning the resolved deadline.
+    pub fn schedule_task_full(
+        &self,
+        id: &str,
+        reason: &str,
+        until: Option<&str>,
+        expected_run_id: Option<i64>,
+    ) -> Result<(Task, Option<i64>)> {
+        let deadline = resolve_deadline(reason, until)?;
+        let conn = self.conn.lock().unwrap();
+        let updated = conn
+            .execute(
+                "UPDATE tasks SET status = 'scheduled', claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, scheduled_until = ?2                  WHERE id = ?1 AND status IN ('todo', 'ready', 'running', 'blocked')                  AND (?3 IS NULL OR current_run_id = ?3)",
+                params![id, deadline, expected_run_id],
+            )
+            .map_err(db_error("schedule"))?;
+        drop(conn);
+        if updated != 1 {
+            return Err(AgentError::session(format!(
+                "kanban: could not schedule {id} (unknown id or not in todo/ready/running/blocked)"
+            )));
+        }
+        self.close_active_run(id, "scheduled", "scheduled", Some(reason), None)?;
+        let mut payload = serde_json::json!({ "reason": reason });
+        if let Some(d) = deadline {
+            payload["scheduled_until"] = serde_json::json!(d);
+        }
+        self.append_event(id, "scheduled", payload)?;
         if !reason.trim().is_empty() {
             self.add_comment(id, "scheduler", reason.trim())?;
         }
-        Ok(task)
+        let task = self
+            .get_task(id)?
+            .ok_or_else(|| AgentError::session("kanban: task vanished"))?;
+        Ok((task, deadline))
     }
 
     /// Manually promote a todo/blocked task to ready (hermes `kanban
@@ -6284,6 +6737,53 @@ impl KanbanStore {
     /// Uses [`DEFAULT_FAILURE_LIMIT`] for the blocked-column guard;
     /// dispatchers pass their configured limit via
     /// [`Self::recompute_ready_with_limit`].
+    /// Wake every `scheduled` park whose deadline has passed (hermes
+    /// `wake_due_scheduled`, run inside the dispatcher tick): the card
+    /// re-lands by parent gating (ready/todo), failures reset, an
+    /// `unblocked` event records the wake. Returns the woken count.
+    pub fn wake_due_scheduled(&self) -> Result<usize> {
+        let now = Self::now();
+        let due: Vec<(String, i64)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id, scheduled_until FROM tasks WHERE status = 'scheduled' AND scheduled_until <= ?1")
+                .map_err(db_error("wake scheduled"))?;
+            let rows = stmt
+                .query_map(params![now], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+                .map_err(db_error("wake scheduled"))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_error("wake scheduled"))?
+        };
+        for (id, deadline) in &due {
+            self.recover_stale_run(id, "invariant recovery on scheduled wake")?;
+            let landing = if self.parents_satisfied(id)? { "ready" } else { "todo" };
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = ?2, scheduled_until = NULL, current_run_id = NULL, consecutive_failures = 0, last_failure_error = NULL WHERE id = ?1",
+                params![id, landing],
+            )
+            .map_err(db_error("wake scheduled"))?;
+            drop(conn);
+            self.append_event(
+                id,
+                "unblocked",
+                serde_json::json!({ "reason": "scheduled deadline elapsed", "status": landing, "deadline": deadline }),
+            )?;
+        }
+        Ok(due.len())
+    }
+
+    /// Are all parents of `id` done/archived (hermes `_parents_satisfied`)?
+    pub fn parents_satisfied(&self, id: &str) -> Result<bool> {
+        for parent in self.parents_of(id)? {
+            match self.get_task(&parent)? {
+                Some(t) if t.status == "done" || t.status == "archived" => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     pub fn recompute_ready(&self) -> Result<Vec<String>> {
         self.recompute_ready_with_limit(DEFAULT_FAILURE_LIMIT)
     }
@@ -9020,6 +9520,7 @@ mod tests {
             goal_max_turns: None,
             workflow_template_id: None,
             current_step_key: None,
+            scheduled_until: None,
         };
         let prompt = worker_prompt(home, &task);
         assert!(prompt.contains("kanban worker for task t_1"));
@@ -11306,4 +11807,88 @@ mod tests {
         let out = run_slash(dir.path(), "runs t_missing");
         assert!(out.contains("not found"), "{out}");
     }
+
+    #[test]
+    fn scheduled_marker_parsing() {
+        // ISO8601 with offset
+        let (raw, deadline) = parse_scheduled_marker(Some("park until SCHEDULED_UNTIL=2030-01-15T09:30:00+03:00 then ping"));
+        assert_eq!(raw.as_deref(), Some("2030-01-15T09:30:00+03:00"));
+        assert_eq!(deadline, Some(1894689000)); // 2030-01-15T06:30:00Z
+        // explicit until beats marker; naive stamp read as UTC
+        assert_eq!(
+            resolve_deadline("SCHEDULED_UNTIL=2030-01-15", Some("2030-02-01T00:00:00Z")).unwrap(),
+            Some(1896134400)
+        );
+        // unreadable marker refused
+        let err = resolve_deadline("SCHEDULED_UNTIL=2030-13-45", None).unwrap_err();
+        assert!(err.to_string().contains("unreadable SCHEDULED_UNTIL"));
+        // no marker, no until -> event park
+        assert_eq!(resolve_deadline("waiting on external approval", None).unwrap(), None);
+        // unparseable explicit until refused
+        assert!(resolve_deadline("", Some("next tuesday")).is_err());
+        // date-only marker means midnight UTC
+        let (_, d) = parse_scheduled_marker(Some("SCHEDULED_UNTIL=2030-01-15"));
+        assert_eq!(d, Some(1894665600)); // 2030-01-15T00:00:00Z
+    }
+
+    #[test]
+    fn schedule_until_wakes_via_dispatcher_tick() {
+        let (_dir, store) = temp_store();
+        let task = make_task(&store, "timed park");
+        // Deadline already in the past -> wake on the next tick
+        let (scheduled, deadline) = store
+            .schedule_task_full(&task.id, "wait 0s", Some("2000-01-01T00:00:00Z"), None)
+            .unwrap();
+        assert_eq!(scheduled.status, "scheduled");
+        assert!(deadline.is_some());
+        assert_eq!(store.wake_due_scheduled().unwrap(), 1);
+        let woken = store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(woken.status, "ready");
+        assert!(woken.scheduled_until.is_none());
+        // event-park (no deadline) is NOT woken
+        let t2 = make_task(&store, "event park");
+        store.schedule_task(&t2.id, "needs orchestrator").unwrap();
+        assert_eq!(store.wake_due_scheduled().unwrap(), 0);
+        assert_eq!(store.get_task(&t2.id).unwrap().unwrap().status, "scheduled");
+    }
+
+    #[test]
+    fn request_changes_routes_back_to_implementer() {
+        let (_dir, store) = temp_store();
+        let task = store
+            .create_task(&NewTask {
+                title: "impl work".into(),
+                assignee: Some("alice".into()),
+                created_by: "tester".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store.ready_task(&task.id).unwrap();
+        store.claim_task(&task.id, "alice", 60).unwrap();
+        // implementer hands to review with explicit reviewer bob
+        store
+            .request_review_full(&task.id, "done, PR #1", None, Some("bob"), None, true)
+            .unwrap();
+        // reviewer claims from review column
+        let claimed = store.claim_review_task(&task.id, "bob", 60).unwrap();
+        assert_eq!(claimed.status, "running");
+        // wrong run id refused
+        let run_id = claimed.current_run_id.unwrap();
+        assert!(store.request_changes(&task.id, "fix tests", Some(run_id + 999)).is_err());
+        // correct verdict: back to alice, ready, failures preserved
+        let (task, implementer) = store
+            .request_changes(&task.id, "fix the tests", Some(run_id))
+            .unwrap();
+        assert_eq!(implementer, "alice");
+        assert_eq!(task.status, "ready");
+        assert_eq!(task.assignee.as_deref(), Some("alice"));
+        // re-review defaults to bob via changes_requested provenance
+        store.claim_task(&task.id, "alice", 60).unwrap();
+        let rereview = store
+            .request_review_full(&task.id, "fixed now", None, None, None, true)
+            .unwrap();
+        assert_eq!(rereview.status, "review");
+        assert_eq!(rereview.assignee.as_deref(), Some("bob"));
+    }
+
 }
