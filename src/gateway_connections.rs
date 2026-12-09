@@ -42,6 +42,16 @@ pub enum StoreError {
     NoSuch(String),
 }
 
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Refused(m) => write!(f, "{}", m),
+            StoreError::Busy(m) => write!(f, "{}", m),
+            StoreError::NoSuch(m) => write!(f, "{}", m),
+        }
+    }
+}
+
 pub type StoreResult<T> = Result<T, StoreError>;
 
 impl From<std::io::Error> for StoreError {

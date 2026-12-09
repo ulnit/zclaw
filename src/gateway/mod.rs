@@ -391,6 +391,26 @@ impl GatewayMetrics {
     }
 }
 
+static BOUND_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static BOUND_HOST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Port the gateway listener actually bound (0 = not bound yet).
+pub fn bound_port() -> Option<u16> {
+    let p = BOUND_PORT.load(std::sync::atomic::Ordering::SeqCst);
+    (p != 0).then_some(p)
+}
+
+/// Host the gateway listener bound (for loopback redirect URIs).
+pub fn bound_host() -> String {
+    BOUND_HOST.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+/// Record the bound listener address (called once the listener is up).
+pub fn set_bound(addr: &std::net::SocketAddr) {
+    BOUND_PORT.store(addr.port(), std::sync::atomic::Ordering::SeqCst);
+    *BOUND_HOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr.ip().to_string());
+}
+
 pub struct GatewayState {
     pub agent: Arc<Agent>,
     pub store: Arc<SqliteSessionStore>,
@@ -3954,6 +3974,170 @@ async fn gateway_connections_primary(Path(id): Path<String>) -> Response {
     match crate::gateway_connections::set_primary(&id) {
         Ok(v) => Json(json!({"ok": true, "registry": v})).into_response(),
         Err(e) => gc_error_response(e),
+    }
+}
+
+fn internal_error(msg: &str) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response()
+}
+
+fn merge_ok(v: &Value) -> Value {
+    let mut out = json!({ "ok": true });
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj {
+            out[k] = val.clone();
+        }
+    }
+    out
+}
+
+async fn gc_oauth_status(Path(id): Path<String>) -> Response {
+    let result = tokio::task::spawn_blocking(move || crate::gateway_connections_oauth::sign_in_status(&id)).await;
+    match result {
+        Ok(Ok(v)) => Json(merge_ok(&v)).into_response(),
+        Ok(Err(e)) => gc_oauth_error(e),
+        Err(e) => internal_error(&e.to_string()),
+    }
+}
+
+async fn gc_oauth_start(Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    let port = crate::gateway::bound_port();
+    let Some(port) = port else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"detail": "This gateway's listener has not bound a port yet."}))).into_response();
+    };
+    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
+    let host = crate::gateway::bound_host();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::gateway_connections_oauth::start_sign_in(&id, &host, port, &provider)
+    }).await;
+    match result {
+        Ok(Ok(v)) => Json(merge_ok(&v)).into_response(),
+        Ok(Err(e)) => gc_oauth_error(e),
+        Err(e) => internal_error(&e.to_string()),
+    }
+}
+
+async fn gc_oauth_complete(Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    let url = body.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::gateway_connections_oauth::complete_from_url(&url, &id)
+    }).await;
+    match result {
+        Ok(Ok(v)) => Json(merge_ok(&v)).into_response(),
+        Ok(Err(e)) => gc_oauth_error(e),
+        Err(e) => internal_error(&e.to_string()),
+    }
+}
+
+async fn gc_oauth_sign_out(Path(id): Path<String>) -> Response {
+    let result = tokio::task::spawn_blocking(move || crate::gateway_connections_oauth::sign_out(&id)).await;
+    match result {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => gc_oauth_error(e),
+        Err(e) => internal_error(&e.to_string()),
+    }
+}
+
+fn gc_oauth_error(e: crate::gateway_connections_oauth::OAuthError) -> Response {
+    use crate::gateway_connections_oauth::OAuthError;
+    use crate::gateway_connections::StoreError;
+    let (status, detail) = match &e {
+        OAuthError::NotSignedIn(m) => (StatusCode::UNAUTHORIZED, json!(m)),
+        OAuthError::SignIn(m) => (StatusCode::BAD_GATEWAY, json!(m)),
+        OAuthError::Store(StoreError::NoSuch(m)) => (StatusCode::NOT_FOUND, json!(m)),
+        OAuthError::Store(StoreError::Refused(m)) => (StatusCode::BAD_REQUEST, json!(m)),
+        OAuthError::Store(StoreError::Busy(m)) => (StatusCode::SERVICE_UNAVAILABLE, json!(m)),
+    };
+    (status, Json(json!({ "detail": detail }))).into_response()
+}
+
+async fn gc_oauth_callback(Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let code = q.get("code").cloned().unwrap_or_default();
+    let state = q.get("state").cloned().unwrap_or_default();
+    let error = q.get("error").cloned().unwrap_or_default();
+    let error_description = q.get("error_description").cloned().unwrap_or_default();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::gateway_connections_oauth::complete_sign_in(
+            &code, &state, &error, &error_description, None, None,
+        )
+    }).await;
+    let page = |title: &str, body: &str| {
+        let html = format!(
+            "<!doctype html><meta charset=\"utf-8\"><title>{t}</title><body style=\"font:15px system-ui;margin:3rem;text-align:center\"><h2>{t}</h2><p>{b}</p>",
+            t = title,
+            b = html_escape(body),
+        );
+        ([(axum::http::header::CACHE_CONTROL, "no-store")], axum::response::Html(html)).into_response() as Response
+    };
+    match result {
+        Ok(Ok(_)) => page("&#10003; Signed in", "You can close this tab and return to Hermes."),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::response::Html(format!(
+                "<!doctype html><meta charset=\"utf-8\"><title>Sign-in failed</title><body style=\"font:15px system-ui;margin:3rem;text-align:center\"><h2>Sign-in failed</h2><p>{}</p>",
+                html_escape(&e.to_string())
+            )),
+        )
+            .into_response(),
+        Err(e) => internal_error(&e.to_string()),
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+async fn gc_ssh_status(Path(id): Path<String>) -> Response {
+    match crate::gateway_connections::find_connection(&id) {
+        Ok(Some(entry)) => {
+            let is_ssh = entry.get("kind").and_then(Value::as_str) == Some("ssh");
+            if !is_ssh {
+                let label = entry.get("label").and_then(Value::as_str).unwrap_or(&id);
+                return (StatusCode::BAD_REQUEST, Json(json!({"detail": format!("\"{}\" is not an SSH connection.", label)}))).into_response();
+            }
+            let status = tokio::task::spawn_blocking(move || crate::gateway_connections_oauth::tunnel_status(&id)).await;
+            match status {
+                Ok(Ok(None)) => Json(json!({ "ok": true, "connected": false })).into_response(),
+                Ok(Ok(Some(v))) => Json({
+                let mut m = merge_ok(&v);
+                m["connected"] = json!(true);
+                m
+            }).into_response(),
+                Ok(Err(e)) => (StatusCode::BAD_GATEWAY, Json(json!({ "message": e.message, "kind": e.kind }))).into_response(),
+                Err(e) => internal_error(&e.to_string()),
+            }
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"detail": format!("No connection with id \"{}\".", id)}))).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"detail": e.to_string()}))).into_response(),
+    }
+}
+
+async fn gc_ssh_connect(Path(id): Path<String>) -> Response {
+    match crate::gateway_connections::find_connection(&id) {
+        Ok(Some(entry)) => {
+            if entry.get("kind").and_then(Value::as_str) != Some("ssh") {
+                let label = entry.get("label").and_then(Value::as_str).unwrap_or(&id);
+                return (StatusCode::BAD_REQUEST, Json(json!({"detail": format!("\"{}\" is not an SSH connection.", label)}))).into_response();
+            }
+            match crate::gateway_connections_oauth::ensure_tunnel(&id) {
+                Ok(v) => Json({
+                let mut m = merge_ok(&v);
+                m["connected"] = json!(true);
+                m
+            }).into_response(),
+                Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "message": e.message, "kind": e.kind }))).into_response(),
+            }
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"detail": format!("No connection with id \"{}\".", id)}))).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"detail": e.to_string()}))).into_response(),
+    }
+}
+
+async fn gc_ssh_disconnect(Path(id): Path<String>) -> Response {
+    match crate::gateway_connections_oauth::disconnect(&id) {
+        Ok(disconnected) => Json(json!({ "ok": true, "disconnected": disconnected })).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "message": e.message, "kind": e.kind }))).into_response(),
     }
 }
 
@@ -11196,6 +11380,43 @@ fn messaging_platform_payload(
 /// per-platform enabled/configured posture + env rows (lean hermes
 /// `/api/messaging/platforms` parity; P337). Config.toml-driven
 /// adapters carry no env rows.
+async fn messaging_relay_status() -> Response {
+    // Team Gateway relay: hermes proxies to the running gateway's relay-link
+    // verb; a gateway without it answers 503 gateway_not_answering.
+    relay_not_answering()
+}
+
+async fn messaging_relay_link(Path(platform): Path<String>) -> Response {
+    relay_not_answering()
+}
+
+async fn messaging_relay_link_state(Path(code): Path<String>) -> Response {
+    relay_not_answering()
+}
+
+async fn messaging_relay_unlink(Path((platform, platform_user_id)): Path<(String, String)>) -> Response {
+    relay_not_answering()
+}
+
+fn relay_not_answering() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "detail": {
+                "code": "gateway_not_answering",
+                "message": "The gateway did not answer. Make sure it is running and up to date: it holds the Team Gateway connection."
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn messaging_platforms_signature() -> Response {
+    // Digest of the platform list, for cheap change polling.
+    let sig = crate::webhook_platforms::platform_list_signature();
+    Json(json!({ "signature": sig })).into_response()
+}
+
 async fn messaging_platforms() -> Response {
     let result = tokio::task::spawn_blocking(|| {
         let config = crate::config::UlncLawConfig::load(None).unwrap_or_default();
@@ -12564,9 +12785,14 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/gateway-connections", get(gateway_connections_list).post(gateway_connections_save))
         .route("/api/gateway-connections/launch-mode", post(gateway_connections_launch_mode))
         .route("/api/gateway-connections/last-used", post(gateway_connections_last_used))
-        .route("/api/gateway-connections/{id}", delete(gateway_connections_remove))
-        .route("/api/gateway-connections/{id}/primary", post(gateway_connections_primary))
-        .route("/api/gateway-connections/{id}/test", post(gateway_connections_test))
+        .route("/api/gateway-connections/:id", delete(gateway_connections_remove))
+        .route("/api/gateway-connections/:id/primary", post(gateway_connections_primary))
+        .route("/api/gateway-connections/:id/test", post(gateway_connections_test))
+        .route("/api/gateway-connections/:id/oauth", get(gc_oauth_status).delete(gc_oauth_sign_out))
+        .route("/api/gateway-connections/:id/oauth/start", post(gc_oauth_start))
+        .route("/api/gateway-connections/:id/oauth/complete", post(gc_oauth_complete))
+        .route("/api/gateway-connections/:id/ssh", get(gc_ssh_status).post(gc_ssh_connect).delete(gc_ssh_disconnect))
+        .route("/webapp/gateway-connections/oauth/callback", get(gc_oauth_callback))
         .route("/api/git/review/list", get(git_review_list))
         .route("/api/git/review/diff", get(git_review_diff))
         .route("/api/git/review/commit-context", get(git_review_commit_context))
@@ -12586,9 +12812,9 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/local-models/hardware", get(local_models_hardware))
         .route("/api/local-models/catalog", get(local_models_catalog))
         .route("/api/local-models/jobs", get(local_models_jobs))
-        .route("/api/local-models/jobs/{job_id}", get(local_models_job))
+        .route("/api/local-models/jobs/:job_id", get(local_models_job))
         .route("/api/local-models/download", post(local_models_download))
-        .route("/api/local-models/models/{model_id}", delete(local_models_delete))
+        .route("/api/local-models/models/:model_id", delete(local_models_delete))
         .route("/api/local-models/activate", post(local_models_activate))
         .route("/api/local-models/download/pause", post(local_models_download_pause))
         .route("/api/local-models/download/resume", post(local_models_download_resume))
@@ -12893,6 +13119,11 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/hooks", get(hooks_info_api))
         .route("/api/portal", get(portal_status_api))
         .route("/api/messaging/platforms", get(messaging_platforms))
+        .route("/api/messaging/platforms/signature", get(messaging_platforms_signature))
+        .route("/api/messaging/relay", get(messaging_relay_status))
+        .route("/api/messaging/relay/:platform/link", post(messaging_relay_link))
+        .route("/api/messaging/relay/link/:code", get(messaging_relay_link_state))
+        .route("/api/messaging/relay/:platform/accounts/:platform_user_id", delete(messaging_relay_unlink))
         .route(
             "/api/messaging/platforms/:id",
             put(messaging_platform_update),
@@ -14320,6 +14551,7 @@ pub async fn serve_multiplex(
         &bound.ip().to_string()
     };
     let bound_display = format!("{bound_host}:{}", bound.port());
+    set_bound(&bound);
     tracing::info!(
         "ulnclaw gateway listening on http://{} (auth: {})",
         bound_display,

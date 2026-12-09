@@ -1295,7 +1295,27 @@ pub async fn webhook_deliver(
     }
 }
 
+/// Cheap digest of the messaging platform configuration, for change polling
+/// (hermes `platform_list_signature`): moves when a platform is added,
+/// enabled, or its credentials change.
+pub fn platform_list_signature() -> String {
+    use sha2::{Digest, Sha256};
+    let config = crate::config::UlncLawConfig::load(None).unwrap_or_default();
+    let messaging = serde_json::to_string(&config.messaging).unwrap_or_default();
+    let env = crate::config::ulnclaw_home().join(".env");
+    let env_state = std::fs::metadata(&env)
+        .map(|m| format!("{:?}", m.modified()))
+        .unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(messaging.as_bytes());
+    hasher.update(env_state.as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+
 #[cfg(test)]
+
 mod tests {
     use super::*;
 
