@@ -328,6 +328,12 @@ enum Commands {
         #[command(subcommand)]
         action: Option<ClipboardAction>,
     },
+    /// Real-profile browsing helpers (close a browser locking its profile)
+    Browser {
+        /// Browser action (close-profile | export-signins)
+        #[command(subcommand)]
+        action: Option<BrowserAction>,
+    },
     /// What Hermes has learned, on a timeline — learned skills & memories
     /// (hermes `hermes journey`; hermes aliases `learning` / `memory-graph`)
     #[command(visible_alias = "learning", visible_alias = "memory-graph")]
@@ -2182,6 +2188,25 @@ enum ClipboardAction {
 }
 
 #[derive(Subcommand)]
+enum BrowserAction {
+    /// Close the browser locking your real profile (asks nothing — run only
+    /// with the user's explicit OK; loses unsaved tabs)
+    CloseProfile {
+        /// Override detected default browser (chrome/edge/brave/brave-origin/chromium)
+        #[arg(long)]
+        browser: Option<String>,
+    },
+    /// Report the stable-Chromium availability for the desktop in-app browser
+    /// sign-in bridge
+    #[command(hide = true)]
+    ExportSignins {
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum CuratorAction {
     /// Skill usage summary (states, provenance, pins, unmanaged)
     Status,
@@ -3415,6 +3440,26 @@ async fn dispatch(cli: Cli, config: UlncLawConfig) -> Result<(), String> {
             }
             None => {
                 eprintln!("usage: ulnclaw clipboard image --out PATH [--json]");
+                Ok(())
+            }
+        },
+        Commands::Browser { action } => match action {
+            Some(BrowserAction::CloseProfile { browser }) => {
+                let code = ulnclaw::browser_cmd::close_profile_cmd(browser.as_deref());
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
+            Some(BrowserAction::ExportSignins { json }) => {
+                let code = ulnclaw::browser_cmd::export_signins_cmd(json);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
+            None => {
+                eprintln!("usage: ulnclaw browser close-profile [--browser KEY]");
                 Ok(())
             }
         },
