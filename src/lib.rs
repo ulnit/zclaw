@@ -78,6 +78,7 @@ pub mod browser_cmd;
 pub mod peer_cmd;
 pub mod verify_cmd;
 pub mod codex_runtime_cmd;
+pub mod lsp;
 pub mod clipboard_cmd;
 pub mod worktree_gc;
 pub mod acp_adapter;
@@ -315,4 +316,13 @@ pub const NAME: &str = env!("CARGO_PKG_NAME");
 /// Get version string
 pub fn version() -> &'static str {
     VERSION
+}
+
+/// Global lock for tests that mutate process environment variables.
+#[cfg(test)]
+pub fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }

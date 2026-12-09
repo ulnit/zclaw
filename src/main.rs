@@ -340,6 +340,11 @@ enum Commands {
         action: Option<CodexRuntimeAction>,
     },
     /// Detect a project's run recipe and smoke-test it
+    /// LSP engine: status / list / install / install-all / restart / which
+    Lsp {
+        #[command(subcommand)]
+        action: ulnclaw::lsp::cli::LspArgs,
+    },
     Verify {
         /// Project root to verify (default: current directory)
         path: Option<PathBuf>,
@@ -3587,6 +3592,7 @@ async fn dispatch(cli: Cli, config: UlncLawConfig) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::Lsp { action } => std::process::exit(ulnclaw::lsp::cli::dispatch(action)),
         Commands::Verify {
             path,
             detect_only,
