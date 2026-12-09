@@ -74,6 +74,8 @@
 
 pub mod a2a;
 pub mod a2a_outbound;
+pub mod clipboard_cmd;
+pub mod worktree_gc;
 pub mod acp_adapter;
 pub mod active_sessions;
 pub mod agent;

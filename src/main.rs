@@ -315,6 +315,19 @@ enum Commands {
         #[command(subcommand)]
         action: Option<CuratorAction>,
     },
+    /// Audit and reclaim accumulated git worktrees and merged branches
+    #[command(alias = "wt")]
+    Worktree {
+        /// Worktree action (list default | prune | restore)
+        #[command(subcommand)]
+        action: Option<ulnclaw::worktree_gc::WorktreeAction>,
+    },
+    /// Read an image from this machine's clipboard (device-local, no gateway)
+    Clipboard {
+        /// Clipboard action (image)
+        #[command(subcommand)]
+        action: Option<ClipboardAction>,
+    },
     /// What Hermes has learned, on a timeline — learned skills & memories
     /// (hermes `hermes journey`; hermes aliases `learning` / `memory-graph`)
     #[command(visible_alias = "learning", visible_alias = "memory-graph")]
@@ -2156,6 +2169,19 @@ enum ComputerUseAction {
 }
 
 #[derive(Subcommand)]
+enum ClipboardAction {
+    /// Write the clipboard image to a file (PNG); exits 1 when no image, 3 when no tool
+    Image {
+        /// Destination file path
+        #[arg(long)]
+        out: String,
+        /// Emit the JSON reply instead of the bare path
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum CuratorAction {
     /// Skill usage summary (states, provenance, pins, unmanaged)
     Status,
@@ -3367,6 +3393,31 @@ async fn dispatch(cli: Cli, config: UlncLawConfig) -> Result<(), String> {
             Ok(())
         }
         Commands::Curator { action } => curator_cmd(action.unwrap_or(CuratorAction::Status)),
+        Commands::Worktree { action } => {
+            let code = ulnclaw::worktree_gc::worktree_cmd(action.unwrap_or(ulnclaw::worktree_gc::WorktreeAction::List {
+                repo: None,
+                json: false,
+                older_than: None,
+            }))
+            .await;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Commands::Clipboard { action } => match action {
+            Some(ClipboardAction::Image { out, json }) => {
+                let code = ulnclaw::clipboard_cmd::clipboard_cmd(PathBuf::from(out).as_path(), json);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
+            None => {
+                eprintln!("usage: ulnclaw clipboard image --out PATH [--json]");
+                Ok(())
+            }
+        },
         Commands::Journey {
             action,
             reveal,
