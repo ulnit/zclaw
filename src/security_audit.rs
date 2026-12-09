@@ -531,6 +531,8 @@ mod tests {
             oauth: Default::default(),
             lazy: false,
             enabled: true,
+            include: None,
+            exclude: None,
         });
         config.mcp.servers.push(crate::mcp::McpServerConfig {
             name: "local".to_string(),
@@ -544,6 +546,8 @@ mod tests {
             oauth: Default::default(),
             lazy: false,
             enabled: true,
+            include: None,
+            exclude: None,
         });
         let components = discover_mcp_components(&config);
         assert_eq!(components.len(), 1);

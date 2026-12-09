@@ -931,6 +931,8 @@ while True:
             oauth: oauth::McpOAuthConfig::default(),
             lazy,
             enabled: true,
+            include: None,
+            exclude: None,
         }
     }
 
@@ -1000,6 +1002,8 @@ while True:
             oauth: oauth::McpOAuthConfig::default(),
             lazy: true,
             enabled: true,
+            include: None,
+            exclude: None,
         };
         let prev = std::env::var("ULNCLAW_HOME").ok();
         std::env::set_var("ULNCLAW_HOME", tmp.path());

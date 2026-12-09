@@ -206,6 +206,8 @@ mod tests {
             oauth: crate::mcp::oauth::McpOAuthConfig::default(),
             lazy: false,
             enabled: true,
+            include: None,
+            exclude: None,
         }
     }
 
