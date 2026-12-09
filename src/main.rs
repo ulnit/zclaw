@@ -334,6 +334,12 @@ enum Commands {
         #[command(subcommand)]
         action: Option<BrowserAction>,
     },
+    /// Bot-to-bot DMs across machines (peer gateways)
+    Peer {
+        /// Peer action (add | list | remove | dm | run | status | stop)
+        #[command(subcommand)]
+        action: Option<PeerAction>,
+    },
     /// What Hermes has learned, on a timeline — learned skills & memories
     /// (hermes `hermes journey`; hermes aliases `learning` / `memory-graph`)
     #[command(visible_alias = "learning", visible_alias = "memory-graph")]
@@ -2207,6 +2213,77 @@ enum BrowserAction {
 }
 
 #[derive(Subcommand)]
+enum PeerAction {
+    /// Register (or update) a peer gateway
+    #[command(alias = "set")]
+    Add {
+        /// Peer name (lowercase slug, e.g. spark, homelab)
+        name: String,
+        /// Peer gateway base URL, e.g. http://spark.lan:8377
+        #[arg(long)]
+        url: String,
+        /// The peer's API key (stored in ~/.ulnclaw/.env)
+        #[arg(long, default_value = "")]
+        key: String,
+        /// Optional description
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// List registered peers
+    #[command(alias = "ls")]
+    List,
+    /// Remove a peer
+    #[command(alias = "rm")]
+    Remove {
+        /// Peer name
+        name: String,
+    },
+    /// Message an agent on a peer gateway and print its reply
+    Dm {
+        /// <peer> or <peer>/<agent> (named profile on a multiplexed peer)
+        target: String,
+        /// Message text (or stdin)
+        message: Option<String>,
+        /// Emit a JSON result
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a long peer turn asynchronously and return its run ID
+    Run {
+        /// <peer> or <peer>/<agent>
+        target: String,
+        /// Message text (or stdin)
+        message: Option<String>,
+        /// Stable retry key (generated when omitted)
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Emit a JSON result
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read the status and final output of an asynchronous peer run
+    Status {
+        /// <peer> or <peer>/<agent>
+        target: String,
+        /// Run ID returned by 'ulnclaw peer run'
+        run_id: String,
+        /// Emit a JSON result
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop one asynchronous peer run without affecting another turn
+    Stop {
+        /// <peer> or <peer>/<agent>
+        target: String,
+        /// Run ID returned by 'ulnclaw peer run'
+        run_id: String,
+        /// Emit a JSON result
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum CuratorAction {
     /// Skill usage summary (states, provenance, pins, unmanaged)
     Status,
@@ -3463,6 +3540,51 @@ async fn dispatch(cli: Cli, config: UlncLawConfig) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::Peer { action } => {
+            let code = match action {
+                None => ulnclaw::peer_cmd::peer_cmd("list", &ulnclaw::peer_cmd::PeerArgs {
+                    name: None, url: None, key: None, note: None, target: None,
+                    message: None, run_id: None, idempotency_key: None, json: false,
+                }),
+                Some(a) => {
+                    let (act, args) = match a {
+                        PeerAction::Add { name, url, key, note } => ("add", ulnclaw::peer_cmd::PeerArgs {
+                            name: Some(name), url: Some(url), key: Some(key), note: Some(note),
+                            target: None, message: None, run_id: None, idempotency_key: None, json: false,
+                        }),
+                        PeerAction::List => ("list", ulnclaw::peer_cmd::PeerArgs {
+                            name: None, url: None, key: None, note: None, target: None,
+                            message: None, run_id: None, idempotency_key: None, json: false,
+                        }),
+                        PeerAction::Remove { name } => ("remove", ulnclaw::peer_cmd::PeerArgs {
+                            name: Some(name), url: None, key: None, note: None, target: None,
+                            message: None, run_id: None, idempotency_key: None, json: false,
+                        }),
+                        PeerAction::Dm { target, message, json } => ("dm", ulnclaw::peer_cmd::PeerArgs {
+                            name: None, url: None, key: None, note: None, target: Some(target),
+                            message, run_id: None, idempotency_key: None, json,
+                        }),
+                        PeerAction::Run { target, message, idempotency_key, json } => ("run", ulnclaw::peer_cmd::PeerArgs {
+                            name: None, url: None, key: None, note: None, target: Some(target),
+                            message, run_id: None, idempotency_key, json,
+                        }),
+                        PeerAction::Status { target, run_id, json } => ("status", ulnclaw::peer_cmd::PeerArgs {
+                            name: None, url: None, key: None, note: None, target: Some(target),
+                            message: None, run_id: Some(run_id), idempotency_key: None, json,
+                        }),
+                        PeerAction::Stop { target, run_id, json } => ("stop", ulnclaw::peer_cmd::PeerArgs {
+                            name: None, url: None, key: None, note: None, target: Some(target),
+                            message: None, run_id: Some(run_id), idempotency_key: None, json,
+                        }),
+                    };
+                    ulnclaw::peer_cmd::peer_cmd(act, &args)
+                }
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Commands::Journey {
             action,
             reveal,
