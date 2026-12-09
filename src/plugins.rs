@@ -714,6 +714,16 @@ pub fn allowlist_entries(home: &Path) -> Vec<String> {
     load_allowlist(home)
 }
 
+/// Record consent for one `event\tcommand` entry (hermes `hooks approve`).
+pub fn allowlist_add(home: &Path, event: &str, command: &str) {
+    let mut allowlist = load_allowlist(home);
+    let key = format!("{event}\t{command}");
+    if !allowlist.iter().any(|a| a == &key) {
+        allowlist.push(key);
+        save_allowlist(home, &allowlist);
+    }
+}
+
 /// Revoke consent for every entry whose command equals `command`
 /// (hermes `hooks revoke`). Returns the number of entries removed.
 pub fn revoke_allowlist(home: &Path, command: &str) -> usize {

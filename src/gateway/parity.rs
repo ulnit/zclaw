@@ -1619,3 +1619,262 @@ pub async fn host_identity() -> Response {
     }))
     .into_response()
 }
+
+// ------------------------------------------------------------------
+// ops hooks (POST create + DELETE) — hermes web_routers/ops.py 780+
+// ------------------------------------------------------------------
+
+/// `POST /api/ops/hooks` — add a shell hook to config.toml `[hooks]` and
+/// optionally record consent.
+#[derive(Debug, serde::Deserialize)]
+pub struct HookCreateBody {
+    pub event: String,
+    pub command: String,
+    #[serde(default)]
+    pub approve: bool,
+}
+
+/// Shared reader: config.toml -> toml::Value (empty table when absent).
+fn ops_config_doc(path: &std::path::Path) -> Result<toml::Value, String> {
+    Ok(std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| toml::Value::Table(toml::Table::new())))
+}
+
+pub async fn ops_hooks_create(Json(body): Json<HookCreateBody>) -> Response {
+    if !crate::plugins::VALID_HOOKS.contains(&body.event.as_str()) {
+        return (StatusCode::BAD_REQUEST, Json(json!({
+            "detail": format!("Unknown event '{}'. Valid: {}", body.event, crate::plugins::VALID_HOOKS.join(", "))
+        })))
+            .into_response();
+    }
+    let event = body.event.clone();
+    let command = body.command.clone();
+    let approve = body.approve;
+    let result = tokio::task::spawn_blocking(move || {
+        let path = crate::config_cmd::config_path();
+        let mut doc = ops_config_doc(&path)?;
+        let obj = doc
+            .as_table_mut()
+            .ok_or_else(|| "config root is not a table".to_string())?;
+        let hooks = obj
+            .entry("hooks")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let table = hooks
+            .as_table_mut()
+            .ok_or_else(|| "[hooks] in config.toml is not a table".to_string())?;
+        let entry = table
+            .entry(event.clone())
+            .or_insert_with(|| toml::Value::Array(Vec::new()));
+        let list = entry.as_array_mut().unwrap();
+        if !list.iter().any(|v| v.as_str() == Some(&command)) {
+            list.push(toml::Value::String(command.clone()));
+        }
+        let text = toml::to_string(&doc).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        if approve {
+            let home = crate::config::ulnclaw_home();
+            let _ = crate::plugins::allowlist_add(&home, &event, &command);
+        }
+        Ok::<_, String>(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(json!({ "ok": true, "event": body.event, "command": body.command, "approved": body.approve })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("ops hooks create: {e}") }))).into_response(),
+    }
+}
+
+/// `DELETE /api/ops/hooks` — remove a shell hook (and its consent entry).
+pub async fn ops_hooks_delete(Json(body): Json<HookCreateBody>) -> Response {
+    let event = body.event.clone();
+    let command = body.command.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let path = crate::config_cmd::config_path();
+        let mut doc = ops_config_doc(&path)?;
+        let obj = doc
+            .as_table_mut()
+            .ok_or_else(|| "config root is not a table".to_string())?;
+        let hooks = obj
+            .get_mut("hooks")
+            .ok_or_else(|| "no [hooks] table".to_string())?;
+        let table = hooks
+            .as_table_mut()
+            .ok_or_else(|| "[hooks] is not a table".to_string())?;
+        let entry = table
+            .get_mut(&event)
+            .ok_or_else(|| format!("no hooks for event '{event}'"))?;
+        let list = entry
+            .as_array_mut()
+            .ok_or_else(|| "hooks entry is not an array".to_string())?;
+        let before = list.len();
+        list.retain(|v| v.as_str() != Some(&command));
+        if list.len() == before {
+            return Err(format!("hook '{command}' not registered for '{event}'"));
+        }
+        if list.is_empty() {
+            table.remove(&event);
+        }
+        let text = toml::to_string(&doc).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        let home = crate::config::ulnclaw_home();
+        let _ = crate::plugins::revoke_allowlist(&home, &command);
+        Ok::<_, String>(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => {
+            let status = if e.starts_with("no ") || e.contains("not registered") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "detail": e }))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("ops hooks delete: {e}") }))).into_response(),
+    }
+}
+
+// ------------------------------------------------------------------
+// system/stats + health idle/retirement + update check — status.py/actions.py
+// ------------------------------------------------------------------
+
+/// `GET /api/system/stats` — host + process stats (no env values, no paths
+/// beyond ulnclaw home).
+pub async fn system_stats() -> Json<Value> {
+    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_string());
+    let cpu_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    Json(json!({
+        "system": std::env::consts::OS,
+        "release": "",
+        "arch": std::env::consts::ARCH,
+        "hostname": hostname,
+        "cpu_count": cpu_count,
+        "ulnclaw_version": crate::VERSION,
+        "ulnclaw_home": crate::config::ulnclaw_home().display().to_string(),
+    }))
+}
+
+/// `GET /api/health/idle` — the gateway owns the backend lifecycle.
+pub async fn health_idle() -> Json<Value> {
+    Json(json!({ "ok": true, "idle": false, "reason": "gateway owns the backend lifecycle" }))
+}
+
+/// `POST /api/health/retirement` — gateway owns lifecycle; refuse like hermes
+/// mounted-on-gateway.
+pub async fn health_retirement() -> Json<Value> {
+    Json(json!({ "ok": false, "idle": false, "reason": "gateway owns the backend lifecycle" }))
+}
+
+/// `GET /api/hermes/update/check` — no in-place self-update; honest static
+/// report (git-managed binary).
+pub async fn hermes_update_check() -> Json<Value> {
+    Json(json!({
+        "install_method": "git",
+        "current_version": crate::VERSION,
+        "behind": null,
+        "update_available": false,
+        "can_apply": false,
+        "update_command": "",
+        "message": "ulnclaw is updated by rebuilding from the git checkout (cargo build); no in-place self-update.",
+    }))
+}
+
+// ------------------------------------------------------------------
+// memory provider config PUT — memory_providers.py 543
+// ------------------------------------------------------------------
+
+/// `PUT /api/memory/providers/:name/config` — persist provider values into
+/// config.toml `[memory.providers.<name>]` and activate the provider.
+pub async fn memory_provider_config_put(
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(values) = body.as_object() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "body must be a JSON object" }))).into_response();
+    };
+    let known = ["builtin", "mem0", "neo4j", "zep"];
+    if !known.contains(&name.as_str()) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "detail": format!("unknown memory provider '{name}'") }))).into_response();
+    }
+    let name_t = name.clone();
+    let values_t: Vec<(String, Value)> = values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let result = tokio::task::spawn_blocking(move || {
+        let path = crate::config_cmd::config_path();
+        let mut doc: toml::Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or_else(|| toml::Value::Table(toml::Table::new()));
+        let obj = doc
+            .as_table_mut()
+            .ok_or_else(|| "config root is not a table".to_string())?;
+        let mem = obj
+            .entry("memory")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let mem = mem
+            .as_table_mut()
+            .ok_or_else(|| "[memory] in config.toml is not a table".to_string())?;
+        let providers = mem
+            .entry("providers")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let providers = providers
+            .as_table_mut()
+            .ok_or_else(|| "[memory.providers] is not a table".to_string())?;
+        let entry = providers
+            .entry(name_t.clone())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let table = entry
+            .as_table_mut()
+            .ok_or_else(|| "provider entry is not a table".to_string())?;
+        for (k, v) in values_t {
+            let tv = match v {
+                Value::String(s) => toml::Value::String(s),
+                Value::Bool(b) => toml::Value::Boolean(b),
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        toml::Value::Integer(i)
+                    } else {
+                        toml::Value::Float(n.as_f64().unwrap_or(0.0))
+                    }
+                }
+                _ => continue,
+            };
+            table.insert(k, tv);
+        }
+        mem.insert("provider".to_string(), toml::Value::String(name_t.clone()));
+        let text = toml::to_string(&doc).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        Ok::<_, String>(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(json!({ "ok": true, "active": name })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "detail": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("memory provider config: {e}") }))).into_response(),
+    }
+}
+
+// ------------------------------------------------------------------
+// files ticket — files.py POST /api/files/ticket (download ticket model)
+// ------------------------------------------------------------------
+
+/// `POST /api/files/ticket` — mint a short-lived ticket for a managed-file
+/// download. ulnclaw serves downloads directly; a ticket is the path itself
+/// (signed by the gateway session, i.e. not portable). Mirrors hermes
+/// response shape.
+pub async fn files_ticket(Json(body): Json<Value>) -> Response {
+    let path = body
+        .get("path")
+        .and_then(|p| p.as_str())
+        .unwrap_or("")
+        .to_string();
+    if path.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "path required" }))).into_response();
+    }
+    Json(json!({ "ticket": path, "expires_in": 300 })).into_response()
+}

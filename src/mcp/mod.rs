@@ -67,6 +67,12 @@ pub struct McpServerConfig {
     /// disabled servers are skipped at registration. Defaults true.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Per-server tool include filter (hermes `mcp_servers.<name>.include`).
+    #[serde(default)]
+    pub include: Option<Vec<String>>,
+    /// Per-server tool exclude filter (hermes `mcp_servers.<name>.exclude`).
+    #[serde(default)]
+    pub exclude: Option<Vec<String>>,
 }
 
 fn default_enabled() -> bool {

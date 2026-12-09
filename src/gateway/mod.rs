@@ -6366,6 +6366,66 @@ async fn mcp_servers_list(State(state): State<Arc<GatewayState>>) -> Json<Value>
     Json(json!({ "servers": servers }))
 }
 
+
+/// `PUT /api/mcp/servers/:name/tools` — persist per-server include/exclude
+/// tool filters (hermes `save_mcp_server_tools_filter`).
+#[derive(Debug, Deserialize)]
+struct McpToolsUpdate {
+    #[serde(default)]
+    include: Option<Vec<String>>,
+    #[serde(default)]
+    exclude: Option<Vec<String>>,
+}
+
+async fn mcp_server_tools_put(
+    State(state): State<Arc<GatewayState>>,
+    Path(name): Path<String>,
+    Json(body): Json<McpToolsUpdate>,
+) -> Response {
+    let path = crate::config_cmd::config_path();
+    let name_t = name.clone();
+    let body_include = body.include.clone();
+    let body_exclude = body.exclude.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut doc: toml::Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or_else(|| toml::Value::Table(toml::Table::new()));
+        let servers = mcp_servers_array_mut(&mut doc)?;
+        let entry = servers
+            .iter_mut()
+            .find(|s| mcp_server_name(s) == name_t)
+            .ok_or_else(|| format!("no MCP server named '{name_t}'"))?;
+        let table = entry
+            .as_table_mut()
+            .ok_or_else(|| "server entry is not a table".to_string())?;
+        let set_list = |t: &mut toml::Table, k: &str, v: &Option<Vec<String>>| {
+            match v {
+                Some(list) if !list.is_empty() => {
+                    t.insert(k.to_string(), toml::Value::Array(list.iter().map(|x| toml::Value::String(x.clone())).collect()));
+                }
+                _ => {
+                    t.remove(k);
+                }
+            }
+        };
+        set_list(table, "include", &body_include);
+        set_list(table, "exclude", &body_exclude);
+        let text = toml::to_string(&doc).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        Ok::<_, String>(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(json!({ "ok": true, "name": name, "tools": { "include": body.include, "exclude": body.exclude } })).into_response(),
+        Ok(Err(e)) => {
+            let status = if e.starts_with("no MCP server") { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+            (status, Json(json!({ "detail": e }))).into_response()
+        }
+        Err(e) => internal_error(&format!("mcp tools update: {e}")).into_response(),
+    }
+}
+
 /// Shared body for the `POST|PUT /api/mcp/servers` CRUD endpoints.
 #[derive(Debug, Deserialize)]
 struct McpServerBody {
@@ -12842,7 +12902,20 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/fs/stat", get(fs_stat_api))
         .route("/api/skills/content", get(skills_content_get).put(skills_content_put))
         .route("/api/skills/lock", put(skills_lock_put))
-        .route("/api/mcp/servers/:name/tools", get(mcp_server_tools))
+        .route(
+            "/api/mcp/servers/:name/tools",
+            get(mcp_server_tools).put(mcp_server_tools_put),
+        )
+        .route("/api/ops/hooks", post(parity::ops_hooks_create).delete(parity::ops_hooks_delete))
+        .route("/api/system/stats", get(parity::system_stats))
+        .route("/api/health/idle", get(parity::health_idle))
+        .route("/api/health/retirement", post(parity::health_retirement))
+        .route("/api/hermes/update/check", get(parity::hermes_update_check))
+        .route("/api/files/ticket", post(parity::files_ticket))
+        .route(
+            "/api/cron/jobs/:id",
+            get(get_job).patch(update_job).put(update_job).delete(delete_job),
+        )
         .route("/api/cron/jobs/:id/cancel", post(cron_job_cancel))
         .route("/api/fs/git-diff", get(fs_git_diff))
         .route("/api/chat/file-upload", post(chat_file_upload))
@@ -13368,7 +13441,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/ops/debug-share", post(parity::ops_debug_share))
         .route(
             "/api/memory/providers/:provider/config",
-            get(parity::memory_provider_config),
+            get(parity::memory_provider_config).put(parity::memory_provider_config_put),
         )
         .route(
             "/api/memory/providers/:provider/oauth/status",
@@ -13398,10 +13471,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         // cron path aliases — the renderer uses /api/cron/jobs while the
         // legacy surface is /api/jobs.
         .route("/api/cron/jobs", post(create_job))
-        .route(
-            "/api/cron/jobs/:id",
-            get(get_job).patch(update_job).delete(delete_job),
-        )
+
         .route("/api/cron/jobs/:id/pause", post(pause_job))
         .route("/api/cron/jobs/:id/resume", post(resume_job))
         .route("/api/cron/jobs/:id/trigger", post(run_job_now))

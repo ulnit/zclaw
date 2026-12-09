@@ -227,6 +227,8 @@ where
             oauth: crate::mcp::oauth::McpOAuthConfig::default(),
             lazy: false,
             enabled: true,
+            include: None,
+            exclude: None,
         };
         let mut client = McpClient::connect(&server_cfg)
             .await
@@ -1343,6 +1345,8 @@ pub async fn health_report(cfg: &ComputerUseConfig) -> Result<Value> {
         oauth: crate::mcp::oauth::McpOAuthConfig::default(),
         lazy: false,
         enabled: true,
+        include: None,
+        exclude: None,
     };
     let mut client = McpClient::connect(&server_cfg)
         .await
