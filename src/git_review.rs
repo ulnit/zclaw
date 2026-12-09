@@ -581,6 +581,212 @@ pub fn gh_auth_status() -> Value {
     }
 }
 
+/// `base_branch_list`: local heads + remote-tracking refs for the
+/// base-branch picker; origin/HEAD (or the local default) is flagged so the
+/// UI can preselect it (hermes `web_git.base_branch_list`).
+pub fn base_branch_list(cwd: &Path) -> Vec<Value> {
+    let out = std::process::Command::new("git")
+        .args([
+            "for-each-ref",
+            "--format=%(refname:short)\t%(committerdate:iso)",
+            "refs/heads",
+            "refs/remotes",
+        ])
+        .current_dir(cwd)
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let names: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.split('\t').next().map(str::to_string))
+        .filter(|n| !n.is_empty() && !n.ends_with("/HEAD"))
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    // origin/HEAD when a remote exists; else the local default branch.
+    let origin_head = std::process::Command::new("git")
+        .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .current_dir(cwd)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let default = origin_head.or_else(|| {
+        std::process::Command::new("git")
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .current_dir(cwd)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    });
+    names
+        .into_iter()
+        .map(|name| {
+            let is_remote = name.starts_with("origin/");
+            json!({
+                "name": name,
+                "isRemote": is_remote,
+                "isDefault": default.as_deref() == Some(name.as_str()),
+            })
+        })
+        .collect()
+}
+
+/// `_pr_payload`: the PR fields the badge strip renders, matching hermes.
+fn pr_payload(pr: &Value) -> Value {
+    let status = match pr.get("state").and_then(Value::as_str) {
+        Some("MERGED") => "merged",
+        Some("CLOSED") => "closed",
+        _ => "open",
+    };
+    json!({
+        "number": pr.get("number").and_then(Value::as_i64).unwrap_or(0),
+        "title": pr.get("title").and_then(Value::as_str).unwrap_or(""),
+        "state": status,
+        "draft": pr.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+        "headRef": pr.get("headRefName").and_then(Value::as_str).unwrap_or(""),
+        "baseRef": pr.get("baseRefName").and_then(Value::as_str).unwrap_or(""),
+        "url": pr.get("url").and_then(Value::as_str).unwrap_or(""),
+        "author": pr.get("author").and_then(|a| a.get("login")).and_then(Value::as_str).unwrap_or(""),
+        "updatedAt": pr.get("updatedAt").and_then(Value::as_str).unwrap_or(""),
+    })
+}
+
+/// `review_pr_list`: PRs for the given branches (plus any asked for by
+/// number), queried per branch through `gh api graphql`. Any failure means
+/// "nothing to badge" (`ghReady: false`), never an error payload.
+pub fn review_pr_list(cwd: &Path, branches: &[String], numbers: &[i64]) -> Value {
+    let not_ready = json!({"ghReady": false, "prs": []});
+    if !cwd.is_dir() {
+        return not_ready;
+    }
+    const CAP: usize = 12;
+    let wanted: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        branches
+            .iter()
+            .filter(|b| !b.is_empty())
+            .filter(|b| seen.insert(b.clone()))
+            .take(CAP)
+            .cloned()
+            .collect()
+    };
+    let by_number: Vec<i64> = {
+        let mut seen = std::collections::HashSet::new();
+        numbers
+            .iter()
+            .filter(|n| **n != 0)
+            .filter(|n| seen.insert(**n))
+            .take(CAP)
+            .copied()
+            .collect()
+    };
+    if wanted.is_empty() && by_number.is_empty() {
+        return not_ready;
+    }
+    let repo_out = std::process::Command::new("gh")
+        .args(["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
+        .current_dir(cwd)
+        .output();
+    let Ok(repo_out) = repo_out else { return not_ready };
+    if !repo_out.status.success() {
+        return not_ready;
+    }
+    let name_with_owner = String::from_utf8_lossy(&repo_out.stdout).trim().to_string();
+    let (owner, name) = name_with_owner.split_once('/').unwrap_or(("", ""));
+    if owner.is_empty() || name.is_empty() {
+        return not_ready;
+    }
+
+    let mut prs: Vec<Value> = Vec::new();
+    const CHUNK: usize = 6;
+    let mut chunks: Vec<(Vec<String>, Vec<i64>)> = Vec::new();
+    for i in (0..wanted.len()).step_by(CHUNK) {
+        chunks.push((wanted[i..(i + CHUNK).min(wanted.len())].to_vec(), Vec::new()));
+    }
+    for i in (0..by_number.len()).step_by(CHUNK) {
+        chunks.push((Vec::new(), by_number[i..(i + CHUNK).min(by_number.len())].to_vec()));
+    }
+    for (branch_chunk, number_chunk) in chunks {
+        let mut exprs: Vec<String> = Vec::new();
+        for b in &branch_chunk {
+            exprs.push(format!(
+                "b{}: pullRequests(headRefName: \"{}\", first: 1, states: [OPEN, MERGED, CLOSED]) {{nodes{{number title state isDraft headRefName baseRefName url author{{login}} updatedAt}}}}",
+                exprs.len(),
+                b.replace('"', "")
+            ));
+        }
+        for n in &number_chunk {
+            exprs.push(format!(
+                "n{0}: pullRequest(number: {0}) {{number title state isDraft headRefName baseRefName url author{{login}} updatedAt}}",
+                n
+            ));
+        }
+        let query = format!("query {{ repository(owner: \"{}\", name: \"{}\") {{ {} }} }}", owner, name, exprs.join(" "));
+        let out = std::process::Command::new("gh")
+            .args(["api", "graphql", "-f", &format!("query={query}")])
+            .current_dir(cwd)
+            .output();
+        let Ok(out) = out else { continue };
+        if !out.status.success() {
+            continue;
+        }
+        let Ok(data) = serde_json::from_slice::<Value>(&out.stdout) else { continue };
+        let Some(repository) = data
+            .get("data")
+            .and_then(|d| d.get("repository"))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        for field in repository.values() {
+            if let Some(nodes) = field.get("nodes").and_then(Value::as_array) {
+                if let Some(pr) = nodes.first() {
+                    if pr.get("headRefName").and_then(Value::as_str).is_some() {
+                        prs.push(pr_payload(pr));
+                    }
+                }
+            } else if field.get("number").is_some() && field.get("headRefName").is_some() {
+                prs.push(pr_payload(field));
+            }
+        }
+    }
+    json!({ "ghReady": true, "prs": prs })
+}
+
+/// `review_create_pr`: create a PR for the current branch (push first),
+/// letting gh fill title/body; gh's own stderr explains a failure.
+pub fn review_create_pr(cwd: &Path) -> Result<Value, String> {
+    let _ = review_push(cwd);
+    let out = std::process::Command::new("gh")
+        .args(["pr", "create", "--fill"])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("gh pr create failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let tail: String = err.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect();
+        let detail = if tail.is_empty() {
+            "is gh installed and authenticated?".to_string()
+        } else {
+            tail
+        };
+        return Err(format!("gh pr create failed: {detail}"));
+    }
+    let out_text = String::from_utf8_lossy(&out.stdout).to_string();
+    let url = out_text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string();
+    Ok(json!({ "url": url }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

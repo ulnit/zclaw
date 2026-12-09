@@ -4379,6 +4379,60 @@ async fn git_review_push(Json(body): Json<GitActionBody>) -> Response {
     }
 }
 
+/// `GET /api/git/base-branches` — base-branch picker data.
+async fn git_base_branches(Query(query): Query<FsPathQuery>) -> Response {
+    let target = match fs_query_path(&query) {
+        Ok(t) => t,
+        Err(response) => return response,
+    };
+    Json(json!({ "branches": crate::git_review::base_branch_list(&target) })).into_response()
+}
+
+/// `GET /api/git/github-pr` — hover-card preview for a PR link in chat.
+async fn git_github_pr(Query(query): Query<HashMap<String, String>>) -> Response {
+    let owner = query.get("owner").cloned().unwrap_or_default();
+    let repo = query.get("repo").cloned().unwrap_or_default();
+    let number = query.get("number").cloned().unwrap_or_default();
+    match crate::github_pr_preview::get_pr_preview(&owner, &repo, &number).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => {
+            let status = axum::http::StatusCode::from_u16(e.status).unwrap_or(axum::http::StatusCode::BAD_REQUEST);
+            (status, Json(json!({ "detail": e.detail }))).into_response()
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct GitPrListBody {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    branches: Vec<String>,
+    #[serde(default)]
+    numbers: Vec<i64>,
+}
+
+/// `POST /api/git/review/pr-list` — PRs for the current branches.
+async fn git_review_pr_list(Json(body): Json<GitPrListBody>) -> Response {
+    let target = match git_action_target(&GitActionBody { path: body.path.clone(), ..Default::default() }) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    Json(crate::git_review::review_pr_list(&target, &body.branches, &body.numbers)).into_response()
+}
+
+/// `POST /api/git/review/create-pr` — create a PR for the current branch.
+async fn git_review_create_pr(Json(body): Json<GitActionBody>) -> Response {
+    let target = match git_action_target(&body) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    match crate::git_review::review_create_pr(&target) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_request(&e, None),
+    }
+}
+
 async fn fs_read_text(Query(query): Query<FsPathQuery>) -> Response {
     let target = match fs_query_path(&query) {
         Ok(target) => target,
@@ -12424,6 +12478,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/git/review/revert", post(git_review_revert))
         .route("/api/git/review/commit", post(git_review_commit))
         .route("/api/git/review/push", post(git_review_push))
+        .route("/api/git/base-branches", get(git_base_branches))
+        .route("/api/git/github-pr", get(git_github_pr))
+        .route("/api/git/review/pr-list", post(git_review_pr_list))
+        .route("/api/git/review/create-pr", post(git_review_create_pr))
         .route("/api/git/gh-auth", get(git_gh_auth))
         .route("/api/local-models/status", get(local_models_status))
         .route("/api/local-models/hardware", get(local_models_hardware))
