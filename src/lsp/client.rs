@@ -138,7 +138,18 @@ fn handle_incoming(shared: &Shared, msg: &serde_json::Value) -> bool {
                     let version = msg
                         .pointer("/params/version")
                         .and_then(|v| v.as_u64());
-                    if let Some(v) = version {
+                    // hermes parity: tag with the echoed version when provided;
+                    // otherwise credit the document's current version — a push
+                    // observed after our change describes it or newer.
+                    let credited = version.or_else(|| {
+                        shared
+                            .diag_version
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&uri)
+                            .copied()
+                    });
+                    if let Some(v) = credited {
                         let mut dv = shared.diag_version.lock().unwrap_or_else(|e| e.into_inner());
                         dv.insert(uri.clone(), v);
                         let mut fresh = shared.fresh.lock().unwrap_or_else(|e| e.into_inner());
@@ -287,11 +298,23 @@ impl LspClient {
                 "name": PathBuf::from(root).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| root.to_string()),
             }],
             "capabilities": {
-                "textDocument": {
-                    "publishDiagnostics": {"relatedInformation": true, "versionSupport": false},
-                    "synchronization": {"dynamicRegistration": false, "didSave": true},
+                "window": {"workDoneProgress": true},
+                "workspace": {
+                    "configuration": true,
+                    "workspaceFolders": true,
+                    "didChangeWatchedFiles": {"dynamicRegistration": true},
+                    "diagnostics": {"refreshSupport": false},
                 },
-                "workspace": {"workspaceFolders": true, "didChangeWatchedFiles": {"dynamicRegistration": false}},
+                "textDocument": {
+                    "synchronization": {"dynamicRegistration": false, "didOpen": true, "didChange": true, "didSave": true, "willSave": false, "willSaveWaitUntil": false},
+                    "diagnostic": {"dynamicRegistration": true, "relatedDocumentSupport": true},
+                    "publishDiagnostics": {"relatedInformation": true, "tagSupport": {"valueSet": [1, 2]}, "versionSupport": true, "codeDescriptionSupport": true, "dataSupport": false},
+                    "hover": {"contentFormat": ["markdown", "plaintext"]},
+                    "definition": {"linkSupport": true},
+                    "references": {},
+                    "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+                },
+                "general": {"positionEncodings": ["utf-16"]},
             },
             "initializationOptions": init_options,
         });

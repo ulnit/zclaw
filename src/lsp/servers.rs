@@ -125,6 +125,8 @@ pub struct ServerContext {
     pub workspace_root: String,
     pub install_strategy: String,
     pub binary_overrides: HashMap<String, Vec<String>>,
+    /// `lsp.servers.<id>.*` entries (command/args pins) — hermes _binary_overrides source.
+    pub servers: HashMap<String, HashMap<String, String>>,
     pub env_overrides: HashMap<String, HashMap<String, String>>,
     pub init_overrides: HashMap<String, serde_json::Value>,
     /// Whether the server may load code the project ships. Defaults closed.
@@ -137,6 +139,7 @@ impl ServerContext {
             workspace_root: workspace_root.to_string(),
             install_strategy: cfg.install_strategy.clone(),
             binary_overrides: cfg.binary_overrides.clone(),
+            servers: cfg.servers.clone(),
             env_overrides: cfg.env_overrides.clone(),
             init_overrides: cfg.init_overrides.clone(),
             trusted: false,
@@ -271,13 +274,36 @@ fn spawn_tsrs(_root: &str, ctx: &ServerContext) -> Option<SpawnSpec> {
 }
 
 fn spawn_tsls(root: &str, ctx: &ServerContext) -> Option<SpawnSpec> {
+    // Pinned `lsp.servers.typescript.command` wins over the probe.
+    if let Some(pinned) = ctx.servers.get("typescript").and_then(|c| c.get("command")) {
+        let mut cmd = vec![pinned.clone()];
+        if let Some(a) = ctx.servers.get("typescript").and_then(|c| c.get("args")) {
+            if !a.is_empty() {
+                cmd.extend(shell_split(a));
+            }
+        }
+        let mut spec = SpawnSpec::new(cmd, root, &ctx.workspace_root);
+        apply_overrides("typescript", &mut spec, ctx);
+        return Some(spec);
+    }
     let bin = find_binary("typescript-language-server", ctx)?;
     let mut spec = SpawnSpec::new(vec![bin, "--stdio".into()], root, &ctx.workspace_root);
-    apply_overrides("typescript-language-server", &mut spec, ctx);
+    apply_overrides("typescript", &mut spec, ctx);
     Some(spec)
 }
 
 fn spawn_vue(root: &str, ctx: &ServerContext) -> Option<SpawnSpec> {
+    if let Some(pinned) = ctx.servers.get("vue-language-server").and_then(|c| c.get("command")) {
+        let mut cmd = vec![pinned.clone()];
+        if let Some(a) = ctx.servers.get("vue-language-server").and_then(|c| c.get("args")) {
+            if !a.is_empty() {
+                cmd.extend(shell_split(a));
+            }
+        }
+        let mut spec = SpawnSpec::new(cmd, root, &ctx.workspace_root);
+        apply_overrides("vue-language-server", &mut spec, ctx);
+        return Some(spec);
+    }
     let bin = find_binary("vue-language-server", ctx)?;
     let mut spec = SpawnSpec::new(vec![bin, "--stdio".into()], root, &ctx.workspace_root);
     apply_overrides("vue-language-server", &mut spec, ctx);
@@ -395,7 +421,52 @@ macro_rules! server {
 }
 
 
+
+/// Split a config `args` string the way a shell would (quotes honored).
+fn shell_split(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in s.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                c => cur.push(c),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn spawn_simple(bin_names: &[&str], args: &[&str], sid: &str, root: &str, ctx: &ServerContext) -> Option<SpawnSpec> {
+    // A pinned `lsp.servers.<id>.command` replaces the probe entirely (hermes
+    // servers.py: override = ctx.binary_overrides.get(server_id)).
+    if let Some(pinned) = ctx.servers.get(sid).and_then(|c| c.get("command")) {
+        let mut cmd = vec![pinned.clone()];
+        if let Some(a) = ctx.servers.get(sid).and_then(|c| c.get("args")) {
+            if !a.is_empty() {
+                cmd.extend(shell_split(a));
+            }
+        }
+        let mut spec = SpawnSpec::new(cmd, root, &ctx.workspace_root);
+        apply_overrides(sid, &mut spec, ctx);
+        return Some(spec);
+    }
     let bin = find_binary_any(bin_names, ctx)?;
     let mut cmd = vec![bin];
     cmd.extend(args.iter().map(|s| s.to_string()));
@@ -890,24 +961,30 @@ pub fn builtin_ids() -> Vec<&'static str> {
 
 /// Find the server whose extension set matches `file_path`, honoring the
 /// deferral gates and the disabled list.
-pub fn server_for_file(file_path: &str, disabled: &[String]) -> Option<ServerDef> {
+pub fn server_for_file(
+    file_path: &str,
+    disabled: &[String],
+    pinned: &[String],
+) -> Option<ServerDef> {
     let ext = file_ext_or_basename(file_path);
-    for def in builtin_servers() {
-        if disabled.iter().any(|d| d == def.server_id) {
-            continue;
-        }
-        if !def.extensions.contains(&ext.as_str()) {
-            continue;
-        }
-        if let Some(gate) = def.declines {
-            if (gate)(file_path) {
-                // Project depends on the checker this one stands in for: skip it.
-                continue;
-            }
-        }
-        return Some(def.clone());
-    }
-    None
+    // hermes _candidates: registry order, but servers with a pinned
+    // `lsp.servers.<id>.command` sort ahead of the rest (stable otherwise).
+    let mut cands: Vec<ServerDef> = builtin_servers()
+        .iter()
+        .filter(|def| def.extensions.contains(&ext.as_str()))
+        .filter(|def| !disabled.iter().any(|d| d == def.server_id))
+        // Disabling a server disables the native checker standing in for it.
+        .filter(|def| def.defers_to.is_empty() || !disabled.iter().any(|d| d == def.defers_to))
+        .cloned()
+        .collect();
+    cands.sort_by_key(|def| !pinned.iter().any(|p| p == def.server_id));
+    // hermes _declined: a checker handing this project to the server it
+    // stands in for is never a candidate — not even as last resort.
+    cands.retain(|def| match def.declines {
+        Some(gate) => !gate(file_path),
+        None => true,
+    });
+    cands.into_iter().next()
 }
 
 #[cfg(test)]
@@ -931,20 +1008,20 @@ mod tests {
 
     #[test]
     fn registry_matches_python() {
-        let def = server_for_file("/repo/x.py", &[]).unwrap();
+        let def = server_for_file("/repo/x.py", &[], &[]).unwrap();
         assert_eq!(def.server_id, "ty");
     }
 
     #[test]
     fn registry_honors_disabled_list() {
         let disabled = vec!["ty".to_string()];
-        let def = server_for_file("/repo/x.py", &disabled).unwrap();
+        let def = server_for_file("/repo/x.py", &disabled, &[]).unwrap();
         assert_eq!(def.server_id, "pyright");
     }
 
     #[test]
     fn registry_matches_rust() {
-        let def = server_for_file("/repo/x.rs", &[]).unwrap();
+        let def = server_for_file("/repo/x.rs", &[], &[]).unwrap();
         assert_eq!(def.server_id, "rust-analyzer");
     }
 
@@ -961,5 +1038,30 @@ mod tests {
         ] {
             assert!(ids.contains(&want), "missing {want}");
         }
+    }
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    /// hermes _candidates: a pinned `lsp.servers.<id>.command` sorts that server
+    /// ahead of an earlier-registry sibling claiming the same extension.
+    #[test]
+    fn binary_override_sorts_first() {
+        let pinned = vec!["typescript".to_string()];
+        let def = server_for_file("/repo/x.ts", &[], &pinned).unwrap();
+        assert_eq!(def.server_id, "typescript");
+        // without the pin, registry order wins (tsrs first)
+        let def = server_for_file("/repo/x.ts", &[], &[]).unwrap();
+        assert_eq!(def.server_id, "tsrs");
+    }
+
+    /// Disabling a server also disables the checker standing in for it (hermes
+    /// `defers_to` rule): "typescript disabled" means no TS checking at all.
+    #[test]
+    fn disabling_deferred_target_disables_stand_in() {
+        let disabled = vec!["pyright".to_string()];
+        assert!(server_for_file("/repo/x.py", &disabled, &[]).is_none());
     }
 }

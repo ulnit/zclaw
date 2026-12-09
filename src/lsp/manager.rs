@@ -71,7 +71,14 @@ impl LspService {
 
     /// The server definition serving `abs_path`, honoring disabled list and gates.
     pub fn server_for_file(&self, abs_path: &str) -> Option<ServerDef> {
-        servers::server_for_file(abs_path, &self.config.disabled_servers)
+        let pinned: Vec<String> = self
+            .config
+            .servers
+            .iter()
+            .filter(|(_, c)| c.contains_key("command"))
+            .map(|(id, _)| id.clone())
+            .collect();
+        servers::server_for_file(abs_path, &self.config.disabled_servers, &pinned)
     }
 
     /// Root for the file under this server's resolver, clamped to the worktree.
@@ -534,5 +541,26 @@ mod tests {
         let svc = LspService::new(LspConfig::default());
         let out = svc.check_file("/x/a.unknownext", None, Some("x")).unwrap();
         assert!(out.is_none());
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    /// Real-server live check. Run with: cargo test live_typescript -- --ignored
+    #[test]
+    #[ignore]
+    fn live_typescript_reports_type_error() {
+        let dir = std::env::temp_dir().join("ulnclaw_lsp_live");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tsconfig.json"), r#"{"compilerOptions":{"strict":true}}"#).unwrap();
+        let bad = dir.join("bad.ts");
+        std::fs::write(&bad, "const x: number = \"hello\";\nconsole.log(x);\n").unwrap();
+        let svc = LspService::from_env();
+        let out = svc.check_file(&bad.to_string_lossy(), None, None).expect("check ok");
+        let diags = out.expect("verdict");
+        assert!(!diags.is_empty(), "expected type-error diagnostics");
+        assert!(diags.iter().any(|d| d.message.contains("string") || d.message.contains("number")), "{diags:?}");
     }
 }
