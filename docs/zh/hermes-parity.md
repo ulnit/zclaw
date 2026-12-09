@@ -90,6 +90,13 @@ hermes-agent v2026.8.3 对标兼容 —— 原生性能，单一静态二进制�
 | 宠物（`agent/pet/` + `hermes_cli/pets.py`） | ✅ 核心 | `src/pets.rs` + … [详情](#宠物-agent-pet-hermes-cli-pets-py) |
 | 建议自动化（`cron/suggestions.py` + `suggestions_cmd.py`） | ✅ 核心 | `cron/suggestions.rs`：`<home>/cron/suggestions.json` JSON 存储（tmp+rename 属主权限写入）， … [详情](#建议自动化-cron-suggestions-py-suggestions-cmd-py) |
 | 状态报告（`hermes_cli/status.py` + `hermes_cli/subcommands/status.py` + `timefmt.py`） | ✅ 核心 | `status.rs`：`show_status` 实现 —— 面板头 + Environment（版本 / home / config.toml / .env … [详情](#状态报告-hermes-cli-status-py-hermes-cli-subcommands-status-py-timefmt-py) |
+| Worktree 审计/回收（`hermes_cli/worktree_*.py`） | ✅ | `worktree_gc.rs`（约 1300 行）：audit（age/size/verdict/reason）、reclaim（lock/parked/kanban/push-state 全保留）、`refs/hermes/archive/*` 归档 list+restore；6 测试 |
+| 剪贴板图像（`hermes_cli/clipboard*.py`） | ✅ | `clipboard_cmd.rs`：PowerShell 双策略、wl-paste/xclip/pngpaste、MIME 魔数、退出码 0/1/3/4；4 测试 |
+| Browser profile 管理（`hermes_cli/browser_connect.py`） | ✅ | `browser_cmd.rs`：close-profile + export-signins；6 测试 |
+| Bot-to-bot DM（`hermes_cli/subcommands/peer.py`） | ✅ | `peer_cmd.rs`：注册表在 `config.toml [bot_peers]`、密钥走 `.env`；5 测试 |
+| Verify 引擎（`agent/verify/`） | ✅ | `verify_cmd.rs`：recipe 检测 + smoke-test；6 测试 |
+| Codex 运行时迁移（`hermes_cli/codex_runtime_plugin_migration.py`） | ✅ | `codex_runtime_cmd.rs`：MigrationReport、managed block 插入/剥离、unmanaged 名单；9 测试 |
+| LSP 引擎（`agent/lsp/`，约 4500 行 Python） | ✅ | `src/lsp/` 17 模块完整移植：protocol（JSON-RPC 分帧）、client（握手/同步/诊断/版本追踪）、manager（per-root 客户端/重启预算/broken 登记/信任门）、servers（30 内置 verbatim）、install（npm/pip/go/manual）、workspace（worktree 感知 root）、compat、noise、reporter、edit_check（80ms 内联宽限）、deferred、eventlog、range_shift、sync_diagnostics、config、cli（status/list/install/install-all/restart/which）；66 测试 + 真 typescript-language-server live 验证（TS2322 类型错误 surfaced） |
 | 日志查看 + 文件日志（`hermes_cli/logs.py` + `hermes_cli/subcommands/logs.py` + `hermes_logging.py` 滚动手柄） | ✅ 核心 | `logs.rs`：查看器实现 —— `LOG_FILES` 注册表（agent/errors/gateway）、`_parse_since`（Ns/m/h/d … [详情](#日志查看-文件日志-hermes-cli-logs-py-hermes-cli-subcommands-logs-py-hermes-logging-py-滚动手柄) |
 | 自更新器（`hermes_cli/subcommands/update.py` + `update_cmd.py` git 核心） | ✅ 核心 | `update.rs`：`--check` 为 `_cmd_update_check` 实现 —— 分支解析（`--branch` > 当前分支 > maste … [详情](#自更新器-hermes-cli-subcommands-update-py-update-cmd-py-git-核心) |
 | 备份与恢复（`hermes_cli/backup.py` + `hermes_cli/subcommands/backup.py`） | ✅ 核心 | `backup.rs`：完整 zip 备份（hermes `run_backup` —— 适配后的 … [详情](#备份与恢复-hermes-cli-backup-py-hermes-cli-subcommands-backup-py) |
