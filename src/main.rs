@@ -334,6 +334,35 @@ enum Commands {
         #[command(subcommand)]
         action: Option<BrowserAction>,
     },
+    /// Detect a project's run recipe and smoke-test it
+    Verify {
+        /// Project root to verify (default: current directory)
+        path: Option<PathBuf>,
+        /// Only detect and print the recipe as JSON; run nothing
+        #[arg(long)]
+        detect_only: bool,
+        /// Save the recipe as .hermes/environment.json in the project
+        #[arg(long)]
+        save: bool,
+        /// Run command phases but skip starting the app / readiness poll
+        #[arg(long)]
+        skip_start: bool,
+        /// Run only the given phase(s); repeatable
+        #[arg(long = "phase", value_name = "PHASE")]
+        phases: Vec<String>,
+        /// Override the port used for the readiness poll
+        #[arg(long)]
+        port: Option<u16>,
+        /// Per-phase timeout in seconds (default: 600)
+        #[arg(long, default_value = "600")]
+        timeout: f64,
+        /// Readiness poll timeout in seconds (default: 60)
+        #[arg(long, default_value = "60")]
+        ready_timeout: f64,
+        /// Emit a machine-readable JSON result
+        #[arg(long)]
+        json: bool,
+    },
     /// Bot-to-bot DMs across machines (peer gateways)
     Peer {
         /// Peer action (add | list | remove | dm | run | status | stop)
@@ -3540,6 +3569,34 @@ async fn dispatch(cli: Cli, config: UlncLawConfig) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::Verify {
+            path,
+            detect_only,
+            save,
+            skip_start,
+            phases,
+            port,
+            timeout,
+            ready_timeout,
+            json,
+        } => {
+            let args = ulnclaw::verify_cmd::VerifyArgs {
+                path,
+                detect_only,
+                save,
+                skip_start,
+                phases,
+                port,
+                timeout,
+                ready_timeout,
+                json,
+            };
+            let code = ulnclaw::verify_cmd::verify_cmd(&args);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Commands::Peer { action } => {
             let code = match action {
                 None => ulnclaw::peer_cmd::peer_cmd("list", &ulnclaw::peer_cmd::PeerArgs {

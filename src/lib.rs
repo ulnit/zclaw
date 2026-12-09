@@ -76,6 +76,7 @@ pub mod a2a;
 pub mod a2a_outbound;
 pub mod browser_cmd;
 pub mod peer_cmd;
+pub mod verify_cmd;
 pub mod clipboard_cmd;
 pub mod worktree_gc;
 pub mod acp_adapter;
