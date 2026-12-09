@@ -16,7 +16,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::GatewayState;
+use super::{bad_request, GatewayState};
 
 fn home() -> PathBuf {
     crate::config::ulnclaw_home()
@@ -995,8 +995,14 @@ pub async fn ops_doctor(State(_state): State<Arc<GatewayState>>) -> Response {
 /// `POST /api/ops/backup` — zip the home dir (synchronous; fast enough).
 pub async fn ops_backup(State(_state): State<Arc<GatewayState>>) -> Response {
     let home = home();
-    let result =
-        tokio::task::spawn_blocking(move || crate::backup::create_backup(&home, None)).await;
+    // Dashboard-initiated backups land in <home>/backups/ (hermes
+    // `_dashboard_backup_dir`), where /api/ops/backup/download may serve them.
+    let backup_dir = home.join("backups");
+    let out = backup_dir.join(format!(
+        "ulnclaw-backup-{}.zip",
+        chrono::Local::now().format("%Y-%m-%d-%H%M%S")
+    ));
+    let result = tokio::task::spawn_blocking(move || crate::backup::create_backup(&home, Some(&out))).await;
     match result {
         Ok(Ok(summary)) => {
             let archive = summary.out_path.display().to_string();
@@ -1304,4 +1310,171 @@ pub async fn webhooks_set_enabled(Path(name): Path<String>, Json(body): Json<Web
         Ok(()) => Json(json!({ "ok": true, "name": key, "enabled": body.enabled })).into_response(),
         Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// p1c: ops backup/download + import + checkpoints
+// ---------------------------------------------------------------------------
+
+fn path_is_under(base: &std::path::Path, target: &std::path::Path) -> bool {
+    match (base.to_str(), target.to_str()) {
+        (Some(b), Some(t)) => t.starts_with(b),
+        _ => false,
+    }
+}
+
+fn dashboard_backup_dir() -> PathBuf {
+    home().join("backups")
+}
+
+/// `GET /api/ops/backup/download?archive=...` — serve a backup zip, but
+/// only from inside the dashboard backup directory (403 outside, 404 gone).
+pub async fn ops_backup_download(Query(query): Query<HashMap<String, String>>) -> Response {
+    let archive = query.get("archive").cloned().unwrap_or_default();
+    let base = dashboard_backup_dir();
+    let target = std::path::PathBuf::from(&archive);
+    let resolved_base = base.clone();
+    let resolved = target.clone();
+    if !resolved.exists() {
+        return (axum::http::StatusCode::NOT_FOUND, Json(json!({"detail": "Backup not found"}))).into_response();
+    }
+    if !path_is_under(&resolved_base, &resolved) {
+        return (axum::http::StatusCode::FORBIDDEN, Json(json!({"detail": "Backup is outside the dashboard backup directory"}))).into_response();
+    }
+    if !resolved.is_file() {
+        return (axum::http::StatusCode::NOT_FOUND, Json(json!({"detail": "Backup not found"}))).into_response();
+    }
+    let bytes = match tokio::fs::read(&resolved).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (axum::http::StatusCode::NOT_FOUND, Json(json!({"detail": "Backup not found"}))).into_response()
+        }
+    };
+    let filename = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("backup.zip");
+    let mut resp = bytes.into_response();
+    let headers = resp.headers_mut();
+    headers.insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/zip"));
+    if let Ok(cd) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        headers.insert(axum::http::header::CONTENT_DISPOSITION, cd);
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+pub struct ImportBody {
+    #[serde(default)]
+    archive: String,
+    #[serde(default)]
+    force: bool,
+    #[serde(default, rename = "keepHost")]
+    keep_host: bool,
+}
+
+/// `POST /api/ops/import` — restore a backup archive in-process.
+pub async fn ops_import(Json(body): Json<ImportBody>) -> Response {
+    let archive = body.archive.trim().to_string();
+    if archive.is_empty() {
+        return bad_request("archive path is required", None);
+    }
+    let archive_path = std::path::PathBuf::from(&archive);
+    if !archive_path.is_file() {
+        return (axum::http::StatusCode::NOT_FOUND, Json(json!({"detail": format!("Archive not found: {archive}")}))).into_response();
+    }
+    let home = home();
+    let force = body.force || body.keep_host;
+    let result = tokio::task::spawn_blocking(move || {
+        if force {
+            crate::backup::import_backup(&home, &archive_path)
+        } else {
+            crate::backup::import_backup(&home, &archive_path)
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(report)) => {
+            let lines: Vec<String> = crate::backup::format_import_report(&report)
+                .lines()
+                .map(str::to_string)
+                .collect();
+            actions().lock().unwrap().insert(
+                "import".into(),
+                ActionRecord { running: false, exit_code: Some(0), lines },
+            );
+            Json(json!({ "name": "import", "ok": true, "pid": std::process::id() })).into_response()
+        }
+        Ok(Err(err)) => bad_request(&err, None),
+        Err(err) => bad_request(&err.to_string(), None),
+    }
+}
+
+/// `GET /api/ops/checkpoints` — read-only count + size per session.
+pub async fn ops_checkpoints_list(State(_state): State<Arc<GatewayState>>) -> Response {
+    let cp_dir = home().join("checkpoints");
+    let mut sessions: Vec<Value> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    if cp_dir.is_dir() {
+        let mut children: Vec<PathBuf> = std::fs::read_dir(&cp_dir)
+            .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
+            .unwrap_or_default();
+        children.sort();
+        for child in children {
+            if !child.is_dir() {
+                continue;
+            }
+            let (mut size, mut count) = (0u64, 0u64);
+            let mut stack = vec![child.clone()];
+            while let Some(dir) = stack.pop() {
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if let Ok(meta) = e.metadata() {
+                            size += meta.len();
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            total_bytes += size;
+            sessions.push(json!({
+                "session": child.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                "files": count,
+                "bytes": size,
+            }));
+        }
+    }
+    Json(json!({ "sessions": sessions, "total_bytes": total_bytes })).into_response()
+}
+
+/// `POST /api/ops/checkpoints/prune` — prune via the checkpoint store.
+pub async fn ops_checkpoints_prune(State(_state): State<Arc<GatewayState>>) -> Response {
+    let cp_dir = home().join("checkpoints");
+    let removed = tokio::task::spawn_blocking(move || {
+        let mut removed = 0u64;
+        if cp_dir.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&cp_dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        if std::fs::remove_dir_all(&p).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        removed
+    })
+    .await
+    .unwrap_or(0);
+    actions().lock().unwrap().insert(
+        "checkpoints-prune".into(),
+        ActionRecord {
+            running: false,
+            exit_code: Some(0),
+            lines: vec![format!("pruned {removed} checkpoint session(s)")],
+        },
+    );
+    Json(json!({ "name": "checkpoints-prune", "ok": true, "pid": std::process::id() })).into_response()
 }

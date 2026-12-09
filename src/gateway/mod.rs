@@ -12951,6 +12951,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         )
         .route("/api/ops/doctor", post(parity::ops_doctor))
         .route("/api/ops/backup", post(parity::ops_backup))
+        .route("/api/ops/backup/download", get(parity::ops_backup_download))
+        .route("/api/ops/import", post(parity::ops_import))
+        .route("/api/ops/checkpoints", get(parity::ops_checkpoints_list))
+        .route("/api/ops/checkpoints/prune", post(parity::ops_checkpoints_prune))
         .route("/api/ops/debug-share", post(parity::ops_debug_share))
         .route(
             "/api/memory/providers/:provider/config",
