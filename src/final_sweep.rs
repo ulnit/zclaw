@@ -111,6 +111,38 @@ pub fn put_skill_content(name: &str, content: &str) -> Result<Value, String> {
     Ok(json!({"ok": true, "name": name}))
 }
 
+/// `POST /api/skills` — create a skill from the dashboard editor (hermes
+/// `create_skill`: name + full SKILL.md content, optional category subdir).
+pub fn create_skill(name: &str, content: &str, category: Option<&str>) -> Result<Value, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Skill name is required.".to_string());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err("Skill name may only contain lowercase letters, digits, '-' and '_'.".to_string());
+    }
+    let home = crate::config::ulnclaw_home();
+    let root = match category.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(cat) => home.join("skills").join(cat),
+        None => home.join("skills"),
+    };
+    let dir = root.join(name);
+    if dir.exists() {
+        return Err(format!("Skill '{name}' already exists."));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let body = if content.trim_start().starts_with("---") {
+        content.to_string()
+    } else {
+        format!("---\nname: {name}\ndescription: TODO\n---\n\n{content}\n")
+    };
+    std::fs::write(dir.join("SKILL.md"), body).map_err(|e| e.to_string())?;
+    Ok(json!({ "success": true, "name": name, "path": dir.display().to_string() }))
+}
+
 /// `PUT /api/skills/lock` — lock/unlock against agent edits
 /// (skills/.usage.json record, hermes `skill_usage.set_locked` parity).
 pub fn set_skill_lock(name: &str, locked: bool) -> Result<Value, String> {

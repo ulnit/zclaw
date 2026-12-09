@@ -4528,6 +4528,16 @@ async fn skills_content_get(Query(q): Query<std::collections::HashMap<String, St
     }
 }
 
+async fn skills_create(Json(body): Json<Value>) -> Response {
+    let name = body["name"].as_str().unwrap_or("");
+    let content = body["content"].as_str().unwrap_or("");
+    let category = body["category"].as_str();
+    match crate::final_sweep::create_skill(name, content, category) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"detail": e}))).into_response(),
+    }
+}
+
 async fn skills_content_put(Json(body): Json<Value>) -> Response {
     let name = body["name"].as_str().unwrap_or("");
     let content = body["content"].as_str().unwrap_or("");
@@ -4713,6 +4723,61 @@ async fn git_review_create_pr(Json(body): Json<GitActionBody>) -> Response {
     match crate::git_review::review_create_pr(&target) {
         Ok(v) => Json(v).into_response(),
         Err(e) => bad_request(&e, None),
+    }
+}
+
+// ── Managed files (desktop FileBrowser; hermes /api/files parity) ────────────
+
+async fn files_list(Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let path = q.get("path").cloned().unwrap_or_default();
+    match crate::managed_files::list(&path) {
+        Ok(v) => Json(v).into_response(),
+        Err((code, msg)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"detail": msg}))).into_response(),
+    }
+}
+
+async fn files_read(Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let path = q.get("path").cloned().unwrap_or_default();
+    match crate::managed_files::read(&path) {
+        Ok((bytes, mime)) => ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response(),
+        Err((code, msg)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"detail": msg}))).into_response(),
+    }
+}
+
+async fn files_download(Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let path = q.get("path").cloned().unwrap_or_default();
+    let name = std::path::Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
+    match crate::managed_files::read(&path) {
+        Ok((bytes, mime)) => {
+            let disp = format!("attachment; filename=\"{}\"", name);
+            ([(axum::http::header::CONTENT_TYPE, mime), (axum::http::header::CONTENT_DISPOSITION, disp)], bytes).into_response()
+        }
+        Err((code, msg)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"detail": msg}))).into_response(),
+    }
+}
+
+async fn files_mkdir(Json(body): Json<Value>) -> Response {
+    let path = body.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+    match crate::managed_files::mkdir(&path) {
+        Ok(v) => Json(v).into_response(),
+        Err((code, msg)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"detail": msg}))).into_response(),
+    }
+}
+
+async fn files_upload(Query(q): Query<std::collections::HashMap<String, String>>, body: axum::body::Bytes) -> Response {
+    let path = q.get("path").cloned().unwrap_or_default();
+    match crate::managed_files::upload(&path, &body) {
+        Ok(v) => Json(v).into_response(),
+        Err((code, msg)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"detail": msg}))).into_response(),
+    }
+}
+
+async fn files_delete(Json(body): Json<Value>) -> Response {
+    let path = body.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+    let recursive = body.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+    match crate::managed_files::delete(&path, recursive) {
+        Ok(v) => Json(v).into_response(),
+        Err((code, msg)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"detail": msg}))).into_response(),
     }
 }
 
@@ -12762,6 +12827,11 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/config/schema", get(config_schema))
         .route("/api/fs/list", get(fs_list))
         .route("/api/fs/read-text", get(fs_read_text))
+        .route("/api/files", get(files_list).delete(files_delete))
+        .route("/api/files/read", get(files_read))
+        .route("/api/files/download", get(files_download))
+        .route("/api/files/mkdir", post(files_mkdir))
+        .route("/api/files/upload", post(files_upload))
         .route("/api/fs/write-text", post(fs_write_text))
         .route("/api/fs/read-data-url", get(fs_read_data_url))
         .route("/api/media", get(media_serve))
@@ -13232,7 +13302,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/status", get(parity::get_status))
         .route("/api/analytics/usage", get(parity::analytics_usage))
         .route("/api/actions/:name/status", get(parity::action_status))
-        .route("/api/skills", get(parity::skills_list))
+        .route("/api/skills", get(parity::skills_list).post(skills_create))
         .route(
             "/api/skills/toggle",
             put(parity::skills_toggle).post(parity::skills_toggle),
@@ -13308,6 +13378,16 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             "/api/memory/providers/:provider/oauth/start",
             post(parity::memory_provider_oauth_start),
         )
+        .route("/api/memory/provider", put(parity::memory_provider_select))
+        .route(
+            "/api/memory/providers/:provider/setup",
+            post(parity::memory_provider_setup),
+        )
+        .route(
+            "/api/shared-metrics/consent",
+            get(parity::shared_metrics_consent_get).put(parity::shared_metrics_consent_put),
+        )
+        .route("/api/host/identity", get(parity::host_identity))
         .route("/api/webhooks/enable", post(parity::webhooks_enable))
         .route("/api/webhooks", get(parity::webhooks_list).post(parity::webhooks_create))
         .route("/api/webhooks/:name", delete(parity::webhooks_delete))

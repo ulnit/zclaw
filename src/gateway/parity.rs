@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -1477,4 +1478,144 @@ pub async fn ops_checkpoints_prune(State(_state): State<Arc<GatewayState>>) -> R
         },
     );
     Json(json!({ "name": "checkpoints-prune", "ok": true, "pid": std::process::id() })).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// p1f: memory provider select/setup, shared-metrics consent, host identity
+// ---------------------------------------------------------------------------
+
+/// `PUT /api/memory/provider` — select the active memory provider (hermes
+/// `set_memory_provider`: validates the name, persists, reports readiness).
+pub async fn memory_provider_select(Json(body): Json<Value>) -> Response {
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let valid = ["builtin", "mem0", "neo4j", "zep"];
+    if provider.is_empty() || !valid.contains(&provider.as_str()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": format!("Unknown memory provider \"{provider}\"."), "valid": valid})),
+        )
+            .into_response();
+    }
+    // Persist to config.yaml's memory.provider (same key hermes writes).
+    let path = crate::config_cmd::config_path();
+    let provider_for_task = provider.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut doc: toml::Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
+        if !doc.is_table() {
+            doc = toml::Value::Table(toml::map::Map::new());
+        }
+        let obj = doc.as_table_mut().unwrap();
+        let mem = obj
+            .entry("memory")
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+        if let Some(m) = mem.as_table_mut() {
+            m.insert("provider".to_string(), toml::Value::String(provider_for_task));
+        }
+        let text = toml::to_string(&doc).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        Ok::<_, String>(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(json!({ "ok": true, "provider": provider })).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "detail": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "detail": e.to_string() }))).into_response(),
+    }
+}
+
+/// `POST /api/memory/providers/:name/setup` — hermes runs the provider's
+/// install recipe; ulnclaw ships builtin only, so others report honestly.
+pub async fn memory_provider_setup(Path(name): Path<String>, Json(body): Json<Value>) -> Response {
+    let _ = body;
+    if name == "builtin" {
+        return Json(json!({ "ok": true, "provider": name, "installed": true, "detail": "builtin memory is always available" })).into_response();
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "detail": format!("No memory provider plugin \"{name}\" is installed in this build."),
+            "provider": name,
+            "installed": false,
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /api/shared-metrics/consent` — the first-run shared-metrics answer.
+pub async fn shared_metrics_consent_get() -> Response {
+    let enabled = read_consent_key("enabled");
+    let send = read_consent_key("send");
+    Json(json!({
+        "enabled": enabled,
+        "send": send,
+        "answered": enabled.is_some(),
+    }))
+    .into_response()
+}
+
+/// `PUT /api/shared-metrics/consent` — one answer per profile.
+pub async fn shared_metrics_consent_put(Json(body): Json<Value>) -> Response {
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let send = body.get("send").and_then(Value::as_bool).unwrap_or(false);
+    let path = crate::config_cmd::config_path();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut doc: toml::Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
+        if !doc.is_table() {
+            doc = toml::Value::Table(toml::map::Map::new());
+        }
+        let obj = doc.as_table_mut().unwrap();
+        let tel = obj
+            .entry("telemetry")
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+        if let Some(t) = tel.as_table_mut() {
+            let sm = t
+                .entry("shared_metrics")
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            if let Some(s) = sm.as_table_mut() {
+                s.insert("enabled".to_string(), toml::Value::Boolean(enabled));
+                s.insert("send".to_string(), toml::Value::Boolean(send));
+            }
+        }
+        let text = toml::to_string(&doc).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        Ok::<_, String>(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(json!({ "enabled": enabled, "send": send, "answered": true })).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "detail": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "detail": e.to_string() }))).into_response(),
+    }
+}
+
+fn read_consent_key(key: &str) -> Option<bool> {
+    let path = crate::config_cmd::config_path();
+    let doc: toml::Value = std::fs::read_to_string(&path).ok().and_then(|t| t.parse().ok())?;
+    doc.get("telemetry")?
+        .get("shared_metrics")?
+        .get(key)?
+        .as_bool()
+}
+
+/// `GET /api/host/identity` — prove who owns this port.
+pub async fn host_identity() -> Response {
+    Json(json!({
+        "ok": true,
+        "protocolVersion": 1,
+        "pid": std::process::id(),
+        "role": "serve",
+        "servesSpa": false,
+    }))
+    .into_response()
 }

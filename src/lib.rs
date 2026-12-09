@@ -259,6 +259,7 @@ pub mod delegation_routes;
 pub mod final_sweep;
 pub mod gateway_connections;
 pub mod gateway_connections_oauth;
+pub mod managed_files;
 pub mod git_review;
 pub mod local_models;
 pub mod messaging_onboarding;
