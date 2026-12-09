@@ -4074,6 +4074,105 @@ async fn local_models_delete(Path(model_id): Path<String>) -> Response {
     }
 }
 
+async fn local_models_download_pause(Json(body): Json<Value>) -> Response {
+    let job_id = body.get("job_id").and_then(|j| j.as_str()).unwrap_or("").to_string();
+    match crate::local_models::pause_job(&job_id) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_request(&e, None),
+    }
+}
+
+async fn local_models_download_resume(Json(body): Json<Value>) -> Response {
+    let job_id = body.get("job_id").and_then(|j| j.as_str()).unwrap_or("").to_string();
+    match crate::local_models::resume_job(&job_id) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_request(&e, None),
+    }
+}
+
+async fn local_models_quickstart(Json(body): Json<Value>) -> Response {
+    let model_id = body.get("model_id").and_then(|m| m.as_str()).map(str::to_string);
+    match crate::local_models::quickstart(model_id.as_deref()) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_request(&e, None),
+    }
+}
+
+async fn local_models_server(Json(body): Json<Value>) -> Response {
+    let action = body.get("action").and_then(|a| a.as_str()).unwrap_or("").to_string();
+    match crate::local_models::server_action(&action) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_request(&e, None),
+    }
+}
+
+async fn local_models_eject(Json(body): Json<Value>) -> Response {
+    let model_id = body.get("model_id").and_then(|m| m.as_str()).unwrap_or("").to_string();
+    match crate::local_models::eject_model(&model_id) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_request(&e, None),
+    }
+}
+
+async fn local_models_search(Query(query): Query<HashMap<String, String>>) -> Response {
+    let q = query.get("q").cloned().unwrap_or_default();
+    let limit = query.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(20);
+    let result = tokio::task::spawn_blocking(move || crate::local_models::search_models(&q, limit)).await;
+    match result {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => bad_request(&e, None),
+        Err(e) => bad_request(&e.to_string(), None),
+    }
+}
+
+async fn local_models_search_files(Query(query): Query<HashMap<String, String>>) -> Response {
+    let repo = query.get("repo").cloned().unwrap_or_default();
+    let result = tokio::task::spawn_blocking(move || crate::local_models::search_repo_files(&repo)).await;
+    match result {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => bad_request(&e, None),
+        Err(e) => bad_request(&e.to_string(), None),
+    }
+}
+
+async fn local_models_download_browsed(Json(body): Json<Value>) -> Response {
+    // Lean port: a browsed download is a plain HF fetch of one .gguf path.
+    let repo = body.get("repo").and_then(|r| r.as_str()).unwrap_or("").to_string();
+    let paths: Vec<String> = body
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let Some(first) = paths.iter().find(|p| p.to_lowercase().ends_with(".gguf")) else {
+        return bad_request("no .gguf files given", None);
+    };
+    let file_name = first.rsplit('/').next().unwrap_or(first).to_string();
+    let model_id = file_name.trim_end_matches(".gguf").to_string();
+    let url = format!("https://huggingface.co/{repo}/resolve/main/{first}");
+    match crate::local_models::start_browsed_download(&model_id, &url, &file_name) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_request(&e, None),
+    }
+}
+
+async fn local_models_sideload(Json(body): Json<Value>) -> Response {
+    let path = body.get("path").and_then(|p| p.as_str()).unwrap_or("").to_string();
+    match crate::local_models::sideload_model(&path) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_request(&e, None),
+    }
+}
+
+async fn local_models_runtime_install() -> Response {
+    // Lean port ships no embedded llama.cpp runtime; report honestly.
+    Json(json!({
+        "job_id": null,
+        "supported": false,
+        "detail": "this build has no embedded llama.cpp runtime; use a system llama-server"
+    }))
+    .into_response()
+}
+
 // ---- profile routes (desktop profile switcher) ----
 
 async fn profile_soul_get(Path(name): Path<String>) -> Response {
@@ -12491,6 +12590,16 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/local-models/download", post(local_models_download))
         .route("/api/local-models/models/{model_id}", delete(local_models_delete))
         .route("/api/local-models/activate", post(local_models_activate))
+        .route("/api/local-models/download/pause", post(local_models_download_pause))
+        .route("/api/local-models/download/resume", post(local_models_download_resume))
+        .route("/api/local-models/quickstart", post(local_models_quickstart))
+        .route("/api/local-models/server", post(local_models_server))
+        .route("/api/local-models/eject", post(local_models_eject))
+        .route("/api/local-models/search", get(local_models_search))
+        .route("/api/local-models/search/files", get(local_models_search_files))
+        .route("/api/local-models/download-browsed", post(local_models_download_browsed))
+        .route("/api/local-models/sideload", post(local_models_sideload))
+        .route("/api/local-models/runtime/install", post(local_models_runtime_install))
         .route("/api/git/file-diff", get(git_file_diff))
         .route("/api/git/worktrees", get(git_worktrees))
         .route("/api/git/worktree/add", post(git_worktree_add))

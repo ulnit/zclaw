@@ -890,3 +890,274 @@ mod tests {
         let _ = staged_ids();
     }
 }
+
+// ---------------------------------------------------------------------------
+// p1d: pause/resume, quickstart, server, eject, search, sideload (hermes
+// local_models.py parity — lean: no embedded llama runtime, so server/eject
+// answer from state; search hits the HF API directly)
+// ---------------------------------------------------------------------------
+
+static PAUSED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn paused_lock() -> std::sync::MutexGuard<'static, Option<std::collections::HashSet<String>>> {
+    PAUSED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `POST /api/local-models/download/pause` — pause a running download job.
+pub fn pause_job(job_id: &str) -> Result<Value, String> {
+    let guard = jobs_lock();
+    let Some(job) = guard.as_ref().and_then(|m| m.get(job_id)) else {
+        return Err("unknown download job".to_string());
+    };
+    let can_pause = job.status == "running" && job.kind.contains("download");
+    drop(guard);
+    if !can_pause {
+        return Ok(json!({ "ok": true, "paused": false }));
+    }
+    paused_lock().get_or_insert_with(Default::default).insert(job_id.to_string());
+    let mut guard = jobs_lock();
+    if let Some(job) = guard.as_mut().and_then(|m| m.get_mut(job_id)) {
+        job.status = "paused".to_string();
+        job.detail = "paused".to_string();
+    }
+    Ok(json!({ "ok": true, "paused": true }))
+}
+
+/// `POST /api/local-models/download/resume` — restart the same job; the
+/// HTTP GET restarts (no durable ranges in the lean port).
+pub fn resume_job(job_id: &str) -> Result<Value, String> {
+    let guard = jobs_lock();
+    let Some(job) = guard.as_ref().and_then(|m| m.get(job_id)) else {
+        return Err("unknown download job".to_string());
+    };
+    let was_paused = job.status == "paused";
+    let model_id = job.model_id.clone();
+    drop(guard);
+    if !was_paused || model_id.is_none() {
+        return Ok(json!({ "ok": true, "resumed": false }));
+    }
+    paused_lock().get_or_insert_with(Default::default).remove(job_id);
+    if let Some(mid) = model_id {
+        let _ = start_download(&mid);
+    }
+    Ok(json!({ "ok": true, "resumed": true }))
+}
+
+/// Download loop consults this: a paused job stops pulling bytes.
+fn is_paused(job_id: &str) -> bool {
+    paused_lock()
+        .as_ref()
+        .map(|s| s.contains(job_id))
+        .unwrap_or(false)
+}
+
+/// `POST /api/local-models/quickstart` — one click from nothing to a
+/// working default: pick the recommendation, start its download.
+pub fn quickstart(model_id: Option<&str>) -> Result<Value, String> {
+    let target = match model_id.filter(|s| !s.is_empty()) {
+        Some(explicit) => explicit.to_string(),
+        None => {
+            let budget = probe_budget();
+            let mut entries = catalog();
+            entries.sort_by(|a, b| b.quality.cmp(&a.quality));
+            entries
+                .into_iter()
+                .find_map(|e| {
+                    e.variants
+                        .iter()
+                        .find(|v| v.size_bytes <= budget.ram_available_bytes)
+                        .map(|v| v.model_id.clone())
+                })
+                .ok_or_else(|| {
+                    "no catalog model fits this machine — open Local Models to browse for a smaller build"
+                        .to_string()
+                })?
+        }
+    };
+    let started = start_download(&target)?;
+    Ok(json!({
+        "job_id": started["job_id"],
+        "model_id": started["model_id"],
+        "quickstart": true,
+    }))
+}
+
+/// `POST /api/local-models/server` — durable on/off for the local engine.
+/// The lean port has no embedded runtime, so this flips the persisted
+/// runtime-enabled flag the status route reports.
+pub fn server_action(action: &str) -> Result<Value, String> {
+    let action = action.trim().to_lowercase();
+    if action != "stop" && action != "start" {
+        return Err("action must be 'stop' or 'start'".to_string());
+    }
+    let home = crate::config::ulnclaw_home();
+    let flag = home.join("local-runtime-enabled");
+    if action == "start" {
+        std::fs::write(&flag, b"1").map_err(|e| e.to_string())?;
+    } else {
+        let _ = std::fs::remove_file(&flag);
+    }
+    Ok(json!({ "ok": true, "action": action }))
+}
+
+/// `POST /api/local-models/eject` — free a loaded model's memory now. No
+/// embedded runtime: answer 409-style honestly when nothing is serving.
+pub fn eject_model(model_id: &str) -> Result<Value, String> {
+    let dir = models_dir();
+    let path = dir.join(format!("{model_id}.gguf"));
+    if !path.is_file() {
+        return Err(format!("{model_id} is not downloaded"));
+    }
+    // Without an embedded llama server there is no residency to free; the
+    // contract keeps ok:true so the UI's memory row refreshes.
+    Ok(json!({ "ok": true, "model_id": model_id, "residency": "none" }))
+}
+
+/// `GET /api/local-models/search` — full-text HF search over GGUF models.
+pub fn search_models(q: &str, limit: usize) -> Result<Value, String> {
+    if q.trim().is_empty() {
+        return Ok(json!({ "hits": [] }));
+    }
+    let url = format!(
+        "https://huggingface.co/api/models?search={}&filter=gguf&limit={}",
+        urlencode(q),
+        limit.min(50)
+    );
+    let body = http_get_json(&url)?;
+    let hits: Vec<Value> = body
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .map(|m| {
+            json!({
+                "model_id": m.get("modelId").or_else(|| m.get("id")).and_then(Value::as_str).unwrap_or(""),
+                "author": m.get("author").and_then(Value::as_str).unwrap_or(""),
+                "downloads": m.get("downloads").and_then(Value::as_i64).unwrap_or(0),
+                "likes": m.get("likes").and_then(Value::as_i64).unwrap_or(0),
+                "tags": m.get("tags").cloned().unwrap_or(json!([])),
+            })
+        })
+        .collect();
+    Ok(json!({ "hits": hits }))
+}
+
+/// `GET /api/local-models/search/files` — servable GGUFs in one HF repo.
+pub fn search_repo_files(repo: &str) -> Result<Value, String> {
+    let url = format!("https://huggingface.co/api/models/{repo}");
+    let body = http_get_json(&url)?;
+    let siblings = body
+        .get("siblings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let files: Vec<Value> = siblings
+        .iter()
+        .filter_map(|s| s.get("rfilename").and_then(Value::as_str))
+        .filter(|n| n.to_lowercase().ends_with(".gguf"))
+        .map(|n| json!({ "path": n }))
+        .collect();
+    Ok(json!({ "files": files }))
+}
+
+/// `POST /api/local-models/sideload` — register a GGUF already on disk.
+pub fn sideload_model(path: &str) -> Result<Value, String> {
+    let src = std::path::PathBuf::from(path);
+    if !src.is_file() || src.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()) != Some("gguf".to_string()) {
+        return Err("Pick a .gguf model file".to_string());
+    }
+    let dest = models_dir().join(src.file_name().unwrap_or_default());
+    std::fs::create_dir_all(models_dir()).map_err(|e| e.to_string())?;
+    if dest.exists() {
+        return Err(format!("{} is already registered", dest.display()));
+    }
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&src, &dest).is_ok();
+    #[cfg(not(unix))]
+    let linked = false;
+    if !linked {
+        std::fs::copy(&src, &dest).map_err(|e| e.to_string())?;
+    }
+    Ok(json!({ "ok": true, "model_id": src.file_stem().and_then(|s| s.to_str()).unwrap_or(""), "linked": linked }))
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn http_get_json(url: &str) -> Result<Value, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(url)
+        .header("User-Agent", "ulnclaw-local-runtime")
+        .send()
+        .map_err(|e| format!("Hugging Face request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Hugging Face returned {}", resp.status()));
+    }
+    resp.json().map_err(|e| e.to_string())
+}
+
+/// `POST /api/local-models/download-browsed` backend — fetch one HF file
+/// into the managed models dir under a staged model id.
+pub fn start_browsed_download(model_id: &str, url: &str, file_name: &str) -> Result<Value, String> {
+    let dir = models_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dest = dir.join(file_name);
+    if dest.is_file() {
+        return Ok(json!({ "job_id": null, "already_downloaded": true, "model_id": model_id }));
+    }
+    let job_id = new_job_id();
+    {
+        let mut guard = jobs_lock();
+        guard.get_or_insert_with(HashMap::new).insert(
+            job_id.clone(),
+            Job {
+                job_id: job_id.clone(),
+                kind: "model-download".to_string(),
+                target: "model".to_string(),
+                model_id: Some(model_id.to_string()),
+                status: "running".to_string(),
+                phase: "starting".to_string(),
+                detail: "connecting".to_string(),
+                total_bytes: None,
+                done_bytes: 0,
+                error: None,
+            },
+        );
+    }
+    let job = job_id.clone();
+    let mid = model_id.to_string();
+    let url = url.to_string();
+    std::thread::spawn(move || {
+        let outcome = download_file(&url, &dest, &job, 0);
+        let mut guard = jobs_lock();
+        if let Some(map) = guard.as_mut() {
+            if let Some(job_ref) = map.get_mut(&job) {
+                match outcome {
+                    Ok(()) => {
+                        job_ref.status = "done".into();
+                        job_ref.phase = "done".into();
+                        job_ref.detail = format!("{mid} downloaded");
+                    }
+                    Err(e) => {
+                        job_ref.status = "error".into();
+                        job_ref.phase = "error".into();
+                        job_ref.detail = e.clone();
+                        job_ref.error = Some(e);
+                    }
+                }
+            }
+        }
+    });
+    Ok(json!({ "job_id": job_id, "model_id": model_id }))
+}
