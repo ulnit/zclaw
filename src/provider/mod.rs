@@ -213,6 +213,13 @@ pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
+    /// Prompt-cache hits: OpenAI `prompt_tokens_details.cached_tokens`,
+    /// Anthropic `cache_read_input_tokens` (hermes parity).
+    #[serde(default)]
+    pub cache_read: Option<u32>,
+    /// Anthropic `cache_creation_input_tokens`.
+    #[serde(default)]
+    pub cache_write: Option<u32>,
 }
 
 impl Usage {
@@ -220,6 +227,16 @@ impl Usage {
         self.prompt_tokens += other.prompt_tokens;
         self.completion_tokens += other.completion_tokens;
         self.total_tokens += other.total_tokens;
+        self.cache_read = match (self.cache_read, other.cache_read) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        self.cache_write = match (self.cache_write, other.cache_write) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
     }
 }
 

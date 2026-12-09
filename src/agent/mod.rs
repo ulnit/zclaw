@@ -233,6 +233,11 @@ pub struct Agent {
     /// Consecutive smart-approval guardian DENY verdicts (circuit breaker,
     /// hermes `approvals.denial_breaker_threshold`). Any approval resets.
     smart_denial_streak: std::sync::atomic::AtomicU64,
+    /// Prompt-cache clock (hermes `prompt_cache_warm_until`): when the
+    /// provider-side cache for this session goes cold.
+    pub(crate) prompt_cache: std::sync::Mutex<crate::prompt_cache_clock::PromptCacheClock>,
+    /// Session-cumulative usage (the REPL `/usage` block).
+    pub(crate) session_usage: std::sync::Mutex<Usage>,
     /// P680: per-session steer inboxes — `/steer` drops messages here
     /// and the session's active turn injects them after the next tool
     /// batch (hermes `/steer` parity).
@@ -417,6 +422,8 @@ impl Agent {
             fallback_active: tokio::sync::Mutex::new(None),
             smart_denial_streak: std::sync::atomic::AtomicU64::new(0),
             steer_inboxes: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            prompt_cache: std::sync::Mutex::new(crate::prompt_cache_clock::PromptCacheClock::new()),
+            session_usage: std::sync::Mutex::new(Usage::default()),
             active_session: std::sync::Mutex::new(None),
             compressors: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
@@ -781,6 +788,20 @@ impl Agent {
     /// P457: configured context budget in tokens.
     pub fn context_budget_tokens(&self) -> usize {
         self.config.context_budget_tokens
+    }
+
+    /// Session-cumulative usage for the REPL `/usage` block.
+    pub fn session_usage(&self) -> Usage {
+        self.session_usage.lock().expect("session_usage").clone()
+    }
+
+    /// The `/usage` prompt-cache line (hermes `render_prompt_cache_state`).
+    pub fn prompt_cache_state(&self) -> String {
+        self.prompt_cache
+            .lock()
+            .expect("prompt_cache")
+            .render_state(crate::prompt_cache_clock::now_secs())
+            .unwrap_or_else(|| "unknown (no cache signal yet)".to_string())
     }
 
     pub fn tool_context(&self) -> Arc<ToolContext> {
@@ -1334,6 +1355,11 @@ impl Agent {
 
             if let Some(ref usage) = response.usage {
                 total_usage.merge(usage);
+                self.prompt_cache
+                    .lock()
+                    .expect("prompt_cache")
+                    .note_response(usage.cache_read, usage.cache_write, crate::prompt_cache_clock::now_secs());
+                self.session_usage.lock().expect("session_usage").merge(usage);
                 if let (Some(store), Some(sid)) = (self.store.as_ref(), session_id.as_ref()) {
                     store
                         .update_usage(sid, usage.prompt_tokens, usage.completion_tokens, 0)
@@ -2203,6 +2229,8 @@ impl SubAgentRunner for Agent {
         }
         // Sub-agents get no clarify (no user present) and no nested runners.
         let child = Agent {
+            prompt_cache: std::sync::Mutex::new(crate::prompt_cache_clock::PromptCacheClock::new()),
+            session_usage: std::sync::Mutex::new(Usage::default()),
             provider: self.provider.clone(),
             tools: self.tools.clone(),
             config: AgentConfig {
@@ -2287,6 +2315,8 @@ impl CronRunner for Agent {
         };
 
         let cron_agent = Agent {
+            prompt_cache: std::sync::Mutex::new(crate::prompt_cache_clock::PromptCacheClock::new()),
+            session_usage: std::sync::Mutex::new(Usage::default()),
             provider: self.provider.clone(),
             tools: self.tools.clone(),
             config: AgentConfig {

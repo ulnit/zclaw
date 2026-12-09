@@ -198,6 +198,7 @@ pub mod projects_db;
 pub mod projects_scan;
 pub mod prompt_size;
 pub mod prompt_stash;
+pub mod prompt_cache_clock;
 pub mod provider;
 pub mod proxy_cmd;
 pub mod qqbot;

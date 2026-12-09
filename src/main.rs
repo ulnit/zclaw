@@ -5563,7 +5563,16 @@ async fn handle_slash(
             }
         }
         "/usage" => {
-            println!("(usage is tracked per session in state.db; see `ulnclaw sessions list`)");
+            // hermes /usage parity: session token block + prompt-cache state line.
+            let u = agent.session_usage();
+            let (inp, outp) = (u.prompt_tokens, u.completion_tokens);
+            let cache_read = u.cache_read.unwrap_or(0);
+            println!("Session usage");
+            println!("  Input tokens:      {inp}");
+            println!("  Output tokens:     {outp}");
+            println!("  Cached tokens:     {cache_read}");
+            let cache = agent.prompt_cache_state();
+            println!("  Prompt cache:      {cache}");
         }
         "/insights" => {
             let days: u32 = rest.parse().unwrap_or(30);

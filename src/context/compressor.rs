@@ -832,6 +832,8 @@ mod tests {
             prompt_tokens: prompt,
             completion_tokens: 0,
             total_tokens: prompt,
+            cache_read: None,
+            cache_write: None,
         }
     }
 

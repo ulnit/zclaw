@@ -496,6 +496,20 @@ struct ApiUsage {
     completion_tokens: u32,
     #[serde(default)]
     total_tokens: u32,
+    #[serde(default)]
+    prompt_tokens_details: Option<ApiPromptTokensDetails>,
+}
+
+#[derive(Deserialize, Debug)]
+struct ApiPromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u32>,
+}
+
+impl ApiUsage {
+    fn cached_tokens(&self) -> Option<u32> {
+        self.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens)
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -590,6 +604,8 @@ pub fn parse_stream_chunk(data: &str) -> crate::error::Result<crate::provider::S
             prompt_tokens: u.prompt_tokens,
             completion_tokens: u.completion_tokens,
             total_tokens: u.total_tokens,
+            cache_read: u.cached_tokens(),
+            cache_write: None,
         }),
         ..Default::default()
     };
@@ -786,6 +802,8 @@ impl Provider for OpenAiProvider {
             prompt_tokens: u.prompt_tokens,
             completion_tokens: u.completion_tokens,
             total_tokens: u.total_tokens,
+            cache_read: u.cached_tokens(),
+            cache_write: None,
         });
 
         Ok(ProviderResponse {

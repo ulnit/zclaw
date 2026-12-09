@@ -659,6 +659,8 @@ pub fn parse_anthropic_response(body: &Value) -> ProviderResponse {
         prompt_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         completion_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         total_tokens: 0,
+        cache_read: u.get("cache_read_input_tokens").and_then(|v| v.as_u64()).map(|v| v as u32),
+        cache_write: u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()).map(|v| v as u32),
     });
     let finish_reason = map_stop_reason(body.get("stop_reason").and_then(|v| v.as_str()));
     ProviderResponse {
@@ -703,6 +705,14 @@ pub fn parse_anthropic_event(data: &str) -> Result<Option<StreamChunk>> {
                             .unwrap_or(0) as u32,
                         completion_tokens: 0,
                         total_tokens: 0,
+                        cache_read: usage
+                            .get("cache_read_input_tokens")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u32),
+                        cache_write: usage
+                            .get("cache_creation_input_tokens")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u32),
                     });
                 }
             }
@@ -796,6 +806,8 @@ pub fn parse_anthropic_event(data: &str) -> Result<Option<StreamChunk>> {
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0) as u32,
                     total_tokens: 0,
+                        cache_read: None,
+                        cache_write: None,
                 });
             }
         }
