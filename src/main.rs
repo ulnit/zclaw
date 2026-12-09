@@ -334,6 +334,11 @@ enum Commands {
         #[command(subcommand)]
         action: Option<BrowserAction>,
     },
+    /// Manage the optional codex app-server runtime (migrate MCP config)
+    CodexRuntime {
+        #[command(subcommand)]
+        action: Option<CodexRuntimeAction>,
+    },
     /// Detect a project's run recipe and smoke-test it
     Verify {
         /// Project root to verify (default: current directory)
@@ -2241,7 +2246,20 @@ enum BrowserAction {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
+enum CodexRuntimeAction {
+    /// Regenerate the ulnclaw-managed block in codex's config.toml
+    Migrate {
+        /// Report what would be written without touching config.toml
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the migration report as JSON (for automation)
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum PeerAction {
     /// Register (or update) a peer gateway
     #[command(alias = "set")]
@@ -3597,6 +3615,21 @@ async fn dispatch(cli: Cli, config: UlncLawConfig) -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::CodexRuntime { action } => match action {
+            Some(CodexRuntimeAction::Migrate { dry_run, json }) => {
+                let code = ulnclaw::codex_runtime_cmd::codex_runtime_migrate_cmd(dry_run, json, None);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
+            None => {
+                println!("Manage the optional codex app-server runtime (migrate MCP config)");
+                println!();
+                println!("Usage: ulnclaw codex-runtime <COMMAND>");
+                Ok(())
+            }
+        },
         Commands::Peer { action } => {
             let code = match action {
                 None => ulnclaw::peer_cmd::peer_cmd("list", &ulnclaw::peer_cmd::PeerArgs {
