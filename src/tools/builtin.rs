@@ -1,6 +1,7 @@
 //! Built-in tool registration — the ulnclaw equivalent of hermes importing
 //! every tools/*.py module (each of which self-registers).
 
+pub mod browser;
 pub mod clarify;
 pub mod cronjob;
 pub mod delegate;
@@ -26,6 +27,7 @@ use crate::tools::ToolRegistry;
 /// via `ToolRegistry::disable_toolset` (see `toolsets` module).
 pub fn register_builtin_tools(registry: &mut ToolRegistry) {
     files::register(registry);
+    browser::register(registry);
     terminal::register(registry);
     web::register(registry);
     memory::register(registry);

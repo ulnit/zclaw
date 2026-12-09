@@ -429,6 +429,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Show account rate-limit windows (the /usage block) without starting a session
+    Usage {
+        /// Provider to query (default: the configured model provider)
+        #[arg(long)]
+        provider: Option<String>,
+        /// Print one JSON document instead of the human-readable block
+        #[arg(long)]
+        json: bool,
+    },
     /// Terminal approval mode: show, or persist manual|smart|off (hermes approvals)
     Approvals {
         /// Mode to persist: manual | smart | off (omit to show current)
@@ -3717,6 +3726,31 @@ async fn dispatch(cli: Cli, config: UlncLawConfig) -> Result<(), String> {
                 ulnclaw::cron::suggestions::handle_suggestions_command(&args.join(" "))
             );
             Ok(())
+        }
+        Commands::Usage { provider, json } => {
+            let provider = provider.unwrap_or_else(|| {
+                ulnclaw::config::UlncLawConfig::load(None).map(|c| c.model.provider).unwrap_or_default()
+            });
+            match ulnclaw::account_usage::fetch_account_usage(&provider).await {
+                Ok(Some(snap)) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&snap).unwrap_or_default());
+                    } else {
+                        for line in ulnclaw::account_usage::render_account_usage_lines(&snap) {
+                            println!("{line}");
+                        }
+                    }
+                    Ok(())
+                }
+                Ok(None) => {
+                    eprintln!("No account usage available for provider '{provider}': the provider has no usage endpoint or no credential is configured for it.");
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("No account usage available for provider '{provider}': the fetch failed: {e}.");
+                    std::process::exit(1);
+                }
+            }
         }
         Commands::Insights { days, source, json } => {
             let engine =
