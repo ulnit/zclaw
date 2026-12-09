@@ -6,7 +6,7 @@
 //! view renders against the ulnclaw gateway exactly like it does against
 //! the python one.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1117,4 +1117,191 @@ pub async fn update_check(State(_state): State<Arc<GatewayState>>) -> Response {
 /// `POST /api/ulnclaw/update` — no-op action (the desktop shell owns updates).
 pub async fn update_run(State(_state): State<Arc<GatewayState>>) -> Response {
     Json(json!({"name": "update", "ok": false, "pid": null})).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Machine-level UI preferences (hermes ui_preferences.py parity)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/ui-preferences` — the machine's store snapshot.
+pub async fn ui_preferences_get(State(_state): State<Arc<GatewayState>>) -> Response {
+    match crate::ui_preferences::read_preferences() {
+        Ok(snap) => {
+            let mut doc = json!({
+                "exists": snap.exists,
+                "revision": snap.revision,
+                "values": snap.values,
+            });
+            if let Some(g) = snap.generation {
+                doc["generation"] = json!(g);
+            }
+            Json(doc).into_response()
+        }
+        Err(e) => (axum::http::StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PreferencesPatch {
+    #[serde(default)]
+    values: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    bases: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    seed: bool,
+}
+
+/// `PATCH /api/ui-preferences` — merge per key (null deletes), seed adds only
+/// missing keys, bases 3-way rebase JSON list/record keys.
+pub async fn ui_preferences_patch(State(_state): State<Arc<GatewayState>>, Json(body): Json<PreferencesPatch>) -> Response {
+    let bases = if body.bases.is_empty() { None } else { Some(&body.bases) };
+    match crate::ui_preferences::write_preferences(&body.values, body.seed, bases) {
+        Ok(snap) => {
+            let mut doc = json!({
+                "exists": snap.exists,
+                "revision": snap.revision,
+                "values": snap.values,
+            });
+            if let Some(g) = snap.generation {
+                doc["generation"] = json!(g);
+            }
+            Json(doc).into_response()
+        }
+        Err(crate::ui_preferences::PreferencesError::Invalid(m)) => {
+            (axum::http::StatusCode::BAD_REQUEST, m).into_response()
+        }
+        Err(crate::ui_preferences::PreferencesError::Busy(m)) => {
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE, m).into_response()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Webhook subscription management (hermes ops.py dashboard routes parity)
+// ---------------------------------------------------------------------------
+
+fn webhook_route_summary(config: &crate::config::UlncLawConfig, name: &str, sub: &crate::webhook_subscriptions::Subscription) -> Value {
+    let base = crate::webhook_subscriptions::base_url(config);
+    let path = format!("/webhooks/{}", name);
+    json!({
+        "name": name,
+        "path": path,
+        "url": format!("{}{}", base, path),
+        "description": sub.description,
+        "events": sub.events,
+        "deliver": sub.deliver,
+        "deliverOnly": sub.deliver_only,
+        "prompt": sub.prompt,
+        "skills": sub.skills,
+        "signature": sub.signature,
+        "secretSet": !sub.secret.is_empty(),
+        // Default-enabled; only an explicit enabled:false turns a route off.
+        "enabled": sub.enabled.unwrap_or(true),
+    })
+}
+
+/// `GET /api/webhooks` — subscriptions with URLs (secret never surfaced).
+pub async fn webhooks_list(State(state): State<Arc<GatewayState>>) -> Response {
+    let subs = crate::webhook_subscriptions::load_subscriptions();
+    let config = crate::config::UlncLawConfig::load(None).unwrap_or_default();
+    let subscriptions: Vec<Value> = subs
+        .iter()
+        .map(|(name, sub)| webhook_route_summary(&config, name, sub))
+        .collect();
+    Json(json!({
+        "enabled": true,
+        "baseUrl": crate::webhook_subscriptions::base_url(&config),
+        "base_url": crate::webhook_subscriptions::base_url(&config),
+        "subscriptions": subscriptions,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct WebhookCreate {
+    name: Option<String>,
+    description: Option<String>,
+    events: Option<Vec<String>>,
+    secret: Option<String>,
+    prompt: Option<String>,
+    skills: Option<Vec<String>>,
+    deliver: Option<String>,
+    deliver_only: Option<bool>,
+    deliver_chat_id: Option<String>,
+    script: Option<String>,
+    signature: Option<String>,
+}
+
+/// `POST /api/webhooks` — dashboard-created subscription; secret surfaced exactly once.
+pub async fn webhooks_create(State(state): State<Arc<GatewayState>>, Json(body): Json<WebhookCreate>) -> Response {
+    let raw = body.name.as_deref().unwrap_or("").trim().to_lowercase().replace(' ', "-");
+    if !crate::webhook_subscriptions::valid_name(&raw) {
+        return (axum::http::StatusCode::BAD_REQUEST, "Invalid name. Use lowercase alphanumeric with hyphens/underscores.").into_response();
+    }
+    if body.deliver_only.unwrap_or(false) && body.deliver.as_deref() == Some("log") {
+        return (axum::http::StatusCode::BAD_REQUEST, "Direct delivery requires a real target (telegram, discord, …), not 'log'.").into_response();
+    }
+    let secret = body.secret.clone().unwrap_or_else(crate::webhook_subscriptions::mint_secret);
+    let mut subs = crate::webhook_subscriptions::load_subscriptions();
+    let expected = subs.get(&raw).cloned();
+    let mut sub = crate::webhook_subscriptions::Subscription {
+        description: body.description.clone().unwrap_or_else(|| format!("Dashboard-created subscription: {raw}")),
+        events: body.events.unwrap_or_default().into_iter().map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect(),
+        secret: secret.clone(),
+        prompt: body.prompt.clone().unwrap_or_default(),
+        skills: body.skills.unwrap_or_default().into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        deliver: body.deliver.clone().unwrap_or_else(|| "log".to_string()),
+        deliver_extra: body.deliver_chat_id.clone().map(|c| crate::webhook_subscriptions::DeliverExtra { chat_id: Some(c) }),
+        script: body.script.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        deliver_only: body.deliver_only.unwrap_or(false),
+        enabled: None,
+        created_at: crate::webhook_subscriptions::created_at_now(),
+        // An omitted signature keeps the stored pin verbatim; an explicit pick replaces it.
+        signature: Some(body.signature.clone().or_else(|| expected.as_ref().and_then(|e| e.signature.clone())).unwrap_or_else(|| "generic".to_string())),
+    };
+    if let Some(extra) = body.deliver_chat_id.clone() {
+        sub.deliver_extra = Some(crate::webhook_subscriptions::DeliverExtra { chat_id: Some(extra) });
+    }
+    subs.insert(raw.clone(), sub.clone());
+    if let Err(e) = crate::webhook_subscriptions::save_subscriptions(&subs) {
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+    }
+    let config = crate::config::UlncLawConfig::load(None).unwrap_or_default();
+    let mut summary = webhook_route_summary(&config, &raw, &sub);
+    summary["secret"] = json!(secret); // surfaced exactly once, on create
+    Json(summary).into_response()
+}
+
+/// `DELETE /api/webhooks/{name}` — remove a subscription.
+pub async fn webhooks_delete(Path(name): Path<String>) -> Response {
+    let key = crate::webhook_subscriptions::normalize_name(&name);
+    let mut subs = crate::webhook_subscriptions::load_subscriptions();
+    if !subs.contains_key(&key) {
+        return (axum::http::StatusCode::NOT_FOUND, format!("No subscription named '{key}'")).into_response();
+    }
+    subs.remove(&key);
+    match crate::webhook_subscriptions::save_subscriptions(&subs) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct WebhookEnabledToggle {
+    enabled: bool,
+}
+
+/// `PUT /api/webhooks/{name}/enabled` — disabled routes stay on disk but the
+/// gateway rejects their events with 403; hot-reload, no restart needed.
+pub async fn webhooks_set_enabled(Path(name): Path<String>, Json(body): Json<WebhookEnabledToggle>) -> Response {
+    let key = crate::webhook_subscriptions::normalize_name(&name);
+    let mut subs = crate::webhook_subscriptions::load_subscriptions();
+    let Some(sub) = subs.get_mut(&key) else {
+        return (axum::http::StatusCode::NOT_FOUND, format!("No subscription named '{key}'")).into_response();
+    };
+    sub.enabled = Some(body.enabled);
+    match crate::webhook_subscriptions::save_subscriptions(&subs) {
+        Ok(()) => Json(json!({ "ok": true, "name": key, "enabled": body.enabled })).into_response(),
+        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
 }

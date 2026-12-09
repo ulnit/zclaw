@@ -39,6 +39,13 @@ pub struct Subscription {
     pub script: Option<String>,
     #[serde(default)]
     pub created_at: String,
+    /// An explicit `enabled: false` keeps the route on disk but the gateway
+    /// rejects its events with 403 (dashboard toggle; default-enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Signature scheme pin for inbound events (`generic` for new routes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -297,6 +304,8 @@ pub fn cmd_subscribe(raw_name: &str, opts: &SubscribeOptions) -> Result<String, 
         deliver_extra: None,
         script: None,
         created_at: created_at_now(),
+        enabled: None,
+        signature: None,
     };
 
     if opts.deliver_only {

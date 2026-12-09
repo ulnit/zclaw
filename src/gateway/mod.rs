@@ -12907,6 +12907,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             post(parity::memory_provider_oauth_start),
         )
         .route("/api/webhooks/enable", post(parity::webhooks_enable))
+        .route("/api/webhooks", get(parity::webhooks_list).post(parity::webhooks_create))
+        .route("/api/webhooks/:name", delete(parity::webhooks_delete))
+        .route("/api/webhooks/:name/enabled", put(parity::webhooks_set_enabled))
+        .route("/api/ui-preferences", get(parity::ui_preferences_get).patch(parity::ui_preferences_patch))
         .route("/api/ulnclaw/update/check", get(parity::update_check))
         .route("/api/ulnclaw/update", post(parity::update_run))
         // cron path aliases — the renderer uses /api/cron/jobs while the
